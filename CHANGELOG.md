@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- 408 and 429 responses are now retried, like 5xx; the other 4xx still fail at once (same change as in livekit/agents#8449 and livekit/agents-js#2958).
+
 ## 1.8.13 — 2026-11-21
 
 - In step with the plugin in livekit/agents#8449 and livekit/agents-js#2958, now on `livekit-agents` 1.8.13 (Node: `@livekit/agents` 1.10.0).
