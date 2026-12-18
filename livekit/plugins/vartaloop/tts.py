@@ -70,6 +70,7 @@ DEFAULT_VOICE = "saanvi"
 API_KEY_ENV = "VARTALOOP_API_KEY"
 _LEGACY_API_KEY_ENV = "VARTALAAP_API_KEY"  # the product's earlier name, still honoured
 SAMPLE_RATE = 24000
+OUTPUT_SAMPLE_RATES = (8000, 16000, 24000)
 NUM_CHANNELS = 1
 USER_AGENT = f"livekit-plugins-vartaloop/{__version__}"
 
@@ -164,6 +165,8 @@ def _request_body(opts: _TTSOptions, *, text: str, request_id: str) -> dict[str,
         body["roman_hindi"] = opts.roman_hindi
     if opts.raw:
         body["raw"] = True
+    if opts.sample_rate != SAMPLE_RATE:
+        body["sample_rate"] = opts.sample_rate
     return body
 
 
@@ -222,8 +225,8 @@ class TTS(tts.TTS):
                 written.
             raw (bool, optional): Skip the server's text normaliser (the text is already
                 normalised). Defaults to False.
-            sample_rate (int, optional): Output sample rate. The API produces 24 kHz; this must
-                be 24000.
+            sample_rate (int, optional): Output sample rate: 24000 (the model's, default), 16000
+                or 8000. The server resamples, so a phone-band agent gets telephone audio.
             base_url (str, optional): The API base URL. Defaults to ``https://api.vartaloop.ai``.
             http_session (aiohttp.ClientSession | None, optional): An existing aiohttp session to
                 use. If not provided, the agents' shared session is used.
@@ -244,9 +247,9 @@ class TTS(tts.TTS):
                 "Vartaloop API key is required, either as argument or set"
                 f" {API_KEY_ENV} environment variable"
             )
-        if sample_rate != SAMPLE_RATE:
+        if sample_rate not in OUTPUT_SAMPLE_RATES:
             raise ValueError(
-                f"Vartaloop TTS produces {SAMPLE_RATE} Hz audio; sample_rate must be it"
+                f"sample_rate must be one of {OUTPUT_SAMPLE_RATES}, got {sample_rate}"
             )
 
         self._opts = _TTSOptions(
