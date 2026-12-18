@@ -144,7 +144,17 @@ def build_llm() -> anthropic.LLM | openai.LLM:
         return anthropic.LLM(model=ANTHROPIC_MODEL, max_tokens=300, caching="ephemeral")
     if LLM_PROVIDER == "openai":
         return openai.LLM(model=OPENAI_MODEL)
-    raise SystemExit(f"LLM_PROVIDER must be 'anthropic' or 'openai', got {LLM_PROVIDER!r}")
+    if LLM_PROVIDER == "sarvam":
+        # Sarvam's chat API is OpenAI-compatible. The ``-conversations`` model answers
+        # without a reasoning pass (measured 0.23 s for a one-line Hinglish reply).
+        return openai.LLM(
+            model=os.getenv("SARVAM_MODEL", "sarvam-105b-conversations"),
+            base_url="https://api.sarvam.ai/v1",
+            api_key=os.environ["SARVAM_API_KEY"],
+        )
+    raise SystemExit(
+        f"LLM_PROVIDER must be 'anthropic', 'openai' or 'sarvam', got {LLM_PROVIDER!r}"
+    )
 
 
 def prewarm(proc: JobProcess) -> None:
@@ -160,6 +170,37 @@ def prewarm(proc: JobProcess) -> None:
 
 
 server.setup_fnc = prewarm
+
+
+#: Output rates the page may pick (the API resamples the model's 24 kHz).
+SAMPLE_RATES = (8000, 16000, 24000)
+
+
+def session_settings(ctx: JobContext) -> dict:
+    """Voice / sample rate / speed the page chose, from the dispatch metadata (local demo UI)."""
+    out: dict = {"voice": VOICE, "sample_rate": 24000, "speed": SPEED}
+    if not ctx.job.metadata:
+        return out
+    try:
+        meta = json.loads(ctx.job.metadata)
+    except ValueError:
+        return out
+    voice = meta.get("voice")
+    if isinstance(voice, str) and 0 < len(voice) <= 40 and voice.replace("_", "").isalnum():
+        out["voice"] = voice
+    try:
+        rate = int(meta.get("sample_rate", 24000))
+        if rate in SAMPLE_RATES:
+            out["sample_rate"] = rate
+    except (TypeError, ValueError):
+        pass
+    try:
+        speed = float(meta.get("speed", out["speed"]))
+        if 0.5 <= speed <= 2.0:
+            out["speed"] = speed
+    except (TypeError, ValueError):
+        pass
+    return out
 
 
 def caller_vartaloop_key(ctx: JobContext) -> str | None:
@@ -181,19 +222,22 @@ def caller_vartaloop_key(ctx: JobContext) -> str | None:
 async def entrypoint(ctx: JobContext) -> None:
     """Called for every room the worker is dispatched to. One call == one conversation."""
     user_key = caller_vartaloop_key(ctx)
+    chosen = session_settings(ctx)
     logger.info(
-        "joining room %s with voice=%s speed=%s byok=%s",
+        "joining room %s with voice=%s speed=%s sample_rate=%s byok=%s",
         ctx.room.name,
-        VOICE,
-        SPEED,
+        chosen["voice"],
+        chosen["speed"],
+        chosen["sample_rate"],
         bool(user_key),
     )
 
     tts = vartaloop.TTS(
         api_key=user_key,  # None -> the plugin falls back to $VARTALOOP_API_KEY
         base_url=VARTALOOP_BASE_URL,
-        voice=VOICE,
-        speed=SPEED,
+        voice=chosen["voice"],
+        speed=chosen["speed"],
+        sample_rate=chosen["sample_rate"],
         expression="neutral",  # "excited", "sad", "whisper" on voices that carry them
         digits="auto",  # Hinglish voices: how digits are read; English voices ignore it
     )
@@ -256,6 +300,30 @@ async def entrypoint(ctx: JobContext) -> None:
         room=ctx.room,
         agent=Agent(instructions=SYSTEM_PROMPT),
     )
+
+    # Live voice switch from the page: a JSON message on the ``vartaloop.settings`` topic.
+    # The sample rate is fixed for the session (the audio track is built at that rate);
+    # the page reconnects to change it.
+    def _on_settings(reader, participant_identity) -> None:  # type: ignore[no-untyped-def]
+        async def apply() -> None:
+            raw = await reader.read_all()
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                return
+            voice = msg.get("voice")
+            if isinstance(voice, str) and 0 < len(voice) <= 40 and voice.replace("_", "").isalnum():
+                speed = msg.get("speed")
+                if isinstance(speed, (int, float)) and 0.5 <= speed <= 2.0:
+                    tts.update_options(voice=voice, speed=float(speed))
+                else:
+                    tts.update_options(voice=voice)
+                logger.info("voice switched to %s (speed %s)", voice, speed)
+                session.say(msg.get("say") or "Okay, voice badal gayi. Aapka order kal shaam tak deliver ho jayega, tracking ID SMS par bheji hai.")
+
+        asyncio.create_task(apply())
+
+    ctx.room.register_text_stream_handler("vartaloop.settings", _on_settings)
 
     # ``say`` speaks fixed text without consulting the LLM.
     await session.say(GREETING)

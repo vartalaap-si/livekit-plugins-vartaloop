@@ -71,6 +71,18 @@ async def test_connect_ws_generic_error_does_not_chain_cause():
     assert SECRET_API_KEY not in repr(err)
 
 
+def test_a_lower_output_rate_is_asked_of_the_server():
+    from livekit.plugins.vartaloop import TTS
+    from livekit.plugins.vartaloop.tts import _request_body
+
+    for rate in (8000, 16000):
+        tts = TTS(api_key=SECRET_API_KEY, sample_rate=rate)
+        assert tts.sample_rate == rate
+        assert _request_body(tts._opts, text="hi", request_id="r")["sample_rate"] == rate
+    tts = TTS(api_key=SECRET_API_KEY)
+    assert "sample_rate" not in _request_body(tts._opts, text="hi", request_id="r")
+
+
 def test_request_body_sends_only_what_differs_from_the_server_defaults():
     from livekit.plugins.vartaloop import TTS
     from livekit.plugins.vartaloop.tts import _request_body
@@ -121,7 +133,7 @@ def test_options_are_validated():
     with pytest.raises(ValueError):
         TTS(api_key=SECRET_API_KEY, digits="de")
     with pytest.raises(ValueError):
-        TTS(api_key=SECRET_API_KEY, sample_rate=16000)
+        TTS(api_key=SECRET_API_KEY, sample_rate=44100)
     tts = TTS(api_key=SECRET_API_KEY)
     with pytest.raises(ValueError):
         tts.update_options(profile="radio")
