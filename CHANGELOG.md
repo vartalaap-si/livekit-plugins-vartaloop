@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Expressive voices: `hx_…` (Hinglish v5 Expressive) and `x_…` (English (US) Expressive). Mood tags that span sentences are reopened in every sentence, a tag cut off on its own is never sent (the API refuses it), and a sound after the last sentence is still spoken. On these voices `expression` is sent as a mood tag (any of the 82 moods), never as `style`. Other voices have the tags removed instead of reading them aloud.
+- New option `roman_hindi` (`romanHindi` in Node): `auto` or `off`.
 - 408 and 429 responses are now retried, like 5xx; the other 4xx still fail at once (same change as in livekit/agents#8449 and livekit/agents-js#2958).
 
 ## 1.8.13 — 2026-11-21

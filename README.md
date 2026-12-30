@@ -35,15 +35,16 @@ sentence without reconnecting.
 
 | option | default | API field | notes |
 |---|---|---|---|
-| `voice` | `saanvi` | `voice` | any id from `GET /v1/voices` (`await tts.list_voices()`); the voice decides the language and the normaliser |
+| `voice` | `saanvi` | `voice` | any id from `GET /v1/voices` (`await tts.list_voices()`); the voice decides the language and the model. `hx_…` and `x_…` are the expressive voices (below) |
 | `model` | `narad` | — | the model family; reported as `tts.model`, the server picks the model from the voice |
-| `expression` | `neutral` | `style` | `neutral` sends nothing; `excited`, `sad`, `whisper` on the voices that carry them |
+| `expression` | `neutral` | `style` | `neutral` sends nothing; `excited`, `sad`, `whisper` on the voices that carry them; on an expressive voice a mood tag (any of the 82 moods) |
 | `digits` | `auto` | `digits` | `hi`, `mixed`, `en`, `auto` (Hinglish voices) |
 | `speed` | voice's pace | `speed` | 0.5–2.0, pitch preserved |
 | `temperature` | server 0.3 | `temperature` | 0–2 |
 | `seed` | random | `seed` | reproducible audio |
 | `postfx` | server on | `postfx` | the loudness / high-pass / limiter chain |
 | `profile` | `default` | `profile` | `telephony` for 8 kHz mu-law delivery |
+| `roman_hindi` | server `auto` | `roman_hindi` | `off` reads Latin words as written instead of as Roman Hindi |
 | `raw` | `False` | `raw` | skip the normaliser |
 | `api_key` | `$VARTALOOP_API_KEY` | `Authorization: Bearer` | never logged; handshake errors are redacted |
 | `base_url` | `https://api.vartaloop.ai` | | |
@@ -51,6 +52,14 @@ sentence without reconnecting.
 
 Errors: a `503` (every worker busy; the server adds `Retry-After`) and `5xx` are retryable and the framework retries per
 its `APIConnectOptions`; `400` (bad text, voice, expression), `401`/`403` (key), `402` (credits) and `413` are not.
+
+## Expressive voices
+
+`hx_…` (Hinglish v5 Expressive, e.g. `hx_bela`) and `x_…` (English (US) Expressive, e.g. `x_becca`) take moods, sounds and pauses
+as tags in the text: `<warm> … </warm>`, `<laughs>`, `<pause>`. Have the LLM write them. The plugin reopens a mood in every sentence
+until its closing tag, never sends a tag on its own (the API refuses a message of only tags), and still speaks a sound after the
+last sentence. On other voices the tags are removed. Through `stream()` first audio matches a direct WebSocket call (p50 ~70 ms
+on `hx_bela`, ~62 ms on `x_becca` from India).
 
 ## Examples
 
