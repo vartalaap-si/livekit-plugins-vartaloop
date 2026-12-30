@@ -13,13 +13,73 @@
     <main class="app">
       <header class="header">
         <h1>Vartaloop voice agent</h1>
-        <p class="sub">Speaks Hindi, Hinglish and English · LiveKit · Deepgram STT · Claude · Vartaloop TTS</p>
+        <p class="sub">Speaks Hindi, Hinglish and English · LiveKit · Deepgram STT · Sarvam LLM · Vartaloop TTS</p>
       </header>
 
       <!-- Connection state: text + a coloured dot. Driven from app.js. -->
       <section class="status" aria-live="polite">
         <span id="status-dot" class="dot dot-off" aria-hidden="true"></span>
         <span id="status-text">Not connected</span>
+      </section>
+
+      <!-- Voice, model and output sample rate. Voice and speed switch live; the sample
+           rate is fixed per session, so changing it reconnects. -->
+      <section class="settings">
+        <label>Model
+          <select id="model">
+            <option value="v5" selected>Hinglish v5 (expressive)</option>
+            <option value="v4">Hinglish v4 (live default)</option>
+          </select>
+        </label>
+        <label>Voice
+          <select id="voice">
+            <optgroup label="Female · v4 and v5">
+              <option value="bela" selected>Bela</option>
+              <option value="saanvi">Saanvi</option>
+              <option value="charu">Charu</option>
+              <option value="meera">Meera</option>
+              <option value="mahi">Mahi</option>
+              <option value="mitali">Mitali</option>
+              <option value="manasi">Manasi</option>
+              <option value="madhavi">Madhavi</option>
+              <option value="mohini">Mohini</option>
+              <option value="malvika">Malvika</option>
+              <option value="mansi">Mansi</option>
+              <option value="mukta">Mukta</option>
+            </optgroup>
+            <optgroup label="Male · v4 and v5">
+              <option value="sahil">Sahil</option>
+              <option value="barun">Barun</option>
+              <option value="manav">Manav</option>
+              <option value="mohan">Mohan</option>
+              <option value="mihir">Mihir</option>
+              <option value="madhav">Madhav</option>
+              <option value="mayank">Mayank</option>
+              <option value="manish">Manish</option>
+              <option value="mukul">Mukul</option>
+              <option value="mohit">Mohit</option>
+              <option value="milan">Milan</option>
+              <option value="mahesh">Mahesh</option>
+            </optgroup>
+            <optgroup label="v5 only">
+              <option value="gautam" data-v5only="1">Gautam (m)</option>
+              <option value="gauri" data-v5only="1">Gauri (f)</option>
+              <option value="diya" data-v5only="1">Diya (f)</option>
+              <option value="arnav" data-v5only="1">Arnav (m)</option>
+            </optgroup>
+          </select>
+        </label>
+        <label>Sample rate
+          <select id="sample-rate">
+            <option value="24000" selected>24 kHz (full band)</option>
+            <option value="16000">16 kHz (wideband)</option>
+            <option value="8000">8 kHz (telephone)</option>
+          </select>
+        </label>
+        <label>Speed
+          <input id="speed" type="number" min="0.5" max="2" step="0.05" value="1.0" />
+        </label>
+        <span id="settings-note" class="settings-note"></span>
       </section>
 
       <!-- Primary controls. Connect asks for a token, joins the room, enables the mic. -->
@@ -55,8 +115,8 @@
       </footer>
     </main>
 
-    <!-- Pinned LiveKit JS SDK. Exposes the global `LivekitClient`. -->
-    <script src="https://cdn.jsdelivr.net/npm/livekit-client@2.23.0/dist/livekit-client.umd.min.js"></script>
-    <script src="app.js"></script>
+    <!-- Pinned LiveKit JS SDK. Exposes the global `LivekitClient`. 2.9.9 matches the local livekit-server 1.8.4 (protocol 15): 2.23 timed out negotiating with it and dropped the call every ~15 s. -->
+    <script src="https://cdn.jsdelivr.net/npm/livekit-client@2.9.9/dist/livekit-client.umd.min.js"></script>
+    <script src="app.js?v=2"></script>
   </body>
 </html>

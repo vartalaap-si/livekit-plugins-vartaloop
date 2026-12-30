@@ -5,7 +5,7 @@ livekit-agents[anthropic,deepgram,openai,silero]==1.8.13
 
 # Vartaloop TTS plugin. Installed from this repository until it is on PyPI; swap for
 # `livekit-plugins-vartaloop==1.8.13` once it is published.
-livekit-plugins-vartaloop @ git+https://github.com/vartalaap-si/livekit-plugins-vartaloop@main
+livekit-plugins-vartaloop @ git+https://github.com/vartalaap-si/livekit-plugins-vartaloop@599766a54508092de31ba90e132376a1257e75cd
 
 # Token server: signs room tokens and serves web/.
 livekit-api==1.2.2

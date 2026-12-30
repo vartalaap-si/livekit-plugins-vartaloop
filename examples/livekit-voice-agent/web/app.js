@@ -32,7 +32,35 @@
     textInput: $("text-input"),
     textSend: $("text-send"),
     unmuteAudio: $("unmute-audio"),
+    voice: $("voice"),
+    model: $("model"),
+    sampleRate: $("sample-rate"),
+    speed: $("speed"),
+    settingsNote: $("settings-note"),
   };
+
+  /** v5 voices are the v4 names with an hx_ prefix; v5-only voices force the v5 model. */
+  function syncModel() {
+    const v5only = el.voice.selectedOptions[0].dataset.v5only === "1";
+    el.model.querySelector('option[value="v4"]').disabled = v5only;
+    if (v5only) el.model.value = "v5";
+  }
+  function voiceId() {
+    return (el.model.value === "v5" ? "hx_" : "") + el.voice.value;
+  }
+  function voiceLabel() {
+    return `${el.voice.selectedOptions[0].text} · Hinglish ${el.model.value}`;
+  }
+
+  function currentSettings() {
+    const speed = parseFloat(el.speed.value);
+    return {
+      voice: voiceId(),
+      sample_rate: parseInt(el.sampleRate.value, 10),
+      speed: Number.isFinite(speed) ? Math.min(2, Math.max(0.5, speed)) : 1.0,
+    };
+  }
+  let sessionRate = null; // sample rate the connected session was started with
 
   /** @type {import("livekit-client").Room | null} */
   let room = null;
@@ -128,7 +156,11 @@
     document.querySelector('meta[name="vartaloop-token-url"]')?.content || "/token";
 
   async function fetchToken() {
-    const res = await fetch(TOKEN_URL);
+    const res = await fetch(TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(currentSettings()),
+    });
     if (res.status === 429) throw new Error("too many conversations from this network this hour, please try later");
     if (!res.ok) throw new Error(`token server replied ${res.status}`);
     return res.json(); // { url, token, room, identity }
@@ -141,6 +173,8 @@
 
     try {
       const { url, token, room: roomName } = await fetchToken();
+      sessionRate = currentSettings().sample_rate;
+      el.settingsNote.textContent = `${voiceLabel()} · ${sessionRate / 1000} kHz`;
 
       room = new Room({
         adaptiveStream: true,
@@ -234,6 +268,24 @@
     await room.localParticipant.sendText(text, { topic: "lk.chat" });
   }
 
+  /** Voice / speed change while connected: tell the agent, it switches without a reconnect. */
+  async function pushVoice() {
+    if (!room) return;
+    const s = currentSettings();
+    el.settingsNote.textContent = `${voiceLabel()} · ${sessionRate / 1000} kHz`;
+    await room.localParticipant.sendText(JSON.stringify({ voice: s.voice, speed: s.speed }), {
+      topic: "vartaloop.settings",
+    });
+  }
+
+  /** Sample rate is fixed per session: reconnect with the new one. */
+  async function changeRate() {
+    if (!room) return;
+    if (currentSettings().sample_rate === sessionRate) return;
+    await disconnect();
+    await connect();
+  }
+
   // -------------------------------------------------------------------------------------
   // Wire up
   // -------------------------------------------------------------------------------------
@@ -241,6 +293,10 @@
   el.disconnect.addEventListener("click", disconnect);
   el.mute.addEventListener("click", toggleMute);
   el.textForm.addEventListener("submit", sendText);
+  el.voice.addEventListener("change", () => { syncModel(); pushVoice(); });
+  el.model.addEventListener("change", pushVoice);
+  el.speed.addEventListener("change", pushVoice);
+  el.sampleRate.addEventListener("change", changeRate);
   el.unmuteAudio.addEventListener("click", async () => {
     if (room) await room.startAudio(); // resumes playback after the user gesture
   });

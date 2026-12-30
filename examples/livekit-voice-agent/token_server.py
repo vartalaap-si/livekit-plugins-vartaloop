@@ -94,6 +94,11 @@ VARTALOOP_BASE_URL = os.getenv("VARTALOOP_BASE_URL", "https://api.vartaloop.ai")
 #: ``VARTALOOP_API_KEY``). Off on the public deployment: every conversation must be metered.
 ALLOW_ANONYMOUS = os.getenv("ALLOW_ANONYMOUS", "true").lower() == "true"
 
+#: Admin-only mode (the portal's admin page). The caller must also send its portal sign-in
+#: (``Authorization: Bearer <id token>``); the token server asks the portal API
+#: (``GET /portal/v1/me``) whether that account is an admin and refuses anyone else.
+REQUIRE_ADMIN = os.getenv("REQUIRE_ADMIN", "false").lower() == "true"
+
 _fernet = Fernet(AGENT_SHARED_SECRET.encode()) if AGENT_SHARED_SECRET else None
 
 
@@ -149,7 +154,31 @@ async def vartaloop_key_is_valid(key: str) -> bool:
         return False
 
 
-def mint_token(room: str, identity: str, user_key: str | None = None) -> str:
+async def caller_is_admin(authorization: str) -> bool:
+    """Whether the portal sign-in in ``authorization`` belongs to a portal admin."""
+    if not authorization.startswith("Bearer ") or len(authorization) > 4096:
+        return False
+    try:
+        async with (
+            aiohttp.ClientSession() as http,
+            http.get(
+                f"{VARTALOOP_BASE_URL}/portal/v1/me",
+                headers={"Authorization": authorization},
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as resp,
+        ):
+            if resp.status != 200:
+                return False
+            me = await resp.json()
+    except (aiohttp.ClientError, ValueError) as exc:
+        logger.warning("could not check the caller's portal account: %s", exc)
+        return False
+    return isinstance(me, dict) and (me.get("user") or {}).get("admin") is True
+
+
+def mint_token(
+    room: str, identity: str, user_key: str | None = None, settings: dict | None = None
+) -> str:
     """Return a signed JWT that lets ``identity`` join ``room`` as a normal participant.
 
     With ``AGENT_NAME`` set the token also asks LiveKit to dispatch that agent into the room.
@@ -171,7 +200,7 @@ def mint_token(room: str, identity: str, user_key: str | None = None) -> str:
         .with_ttl(timedelta(seconds=TOKEN_TTL_SECONDS))
     )
     if AGENT_NAME:
-        metadata: dict[str, str] = {}
+        metadata: dict = dict(settings or {})
         if user_key:
             assert _fernet is not None
             metadata["vartaloop_key"] = _fernet.encrypt(user_key.encode()).decode()
@@ -203,6 +232,9 @@ async def handle_token(request: web.Request) -> web.Response:
             raise web.HTTPBadRequest(text="body must be a JSON object")
     params = {**request.query, **body}
 
+    if REQUIRE_ADMIN and not await caller_is_admin(request.headers.get("Authorization", "")):
+        raise web.HTTPForbidden(text="this agent is open to portal admins only")
+
     user_key = params.get("key")
     if user_key:
         if not isinstance(user_key, str) or len(user_key) > 200:
@@ -223,7 +255,11 @@ async def handle_token(request: web.Request) -> web.Response:
     if len(room) > 64 or len(identity) > 64:
         raise web.HTTPBadRequest(text="room and identity must be at most 64 characters")
 
-    jwt = mint_token(room, identity, user_key)
+    # Voice / sample rate / speed picked on the page; the agent validates them again.
+    settings = {k: params[k] for k in ("voice", "sample_rate", "speed") if k in params}
+    if len(json.dumps(settings)) > 300:
+        raise web.HTTPBadRequest(text="voice, sample_rate and speed must be short values")
+    jwt = mint_token(room, identity, user_key, settings)
     logger.info("token for identity=%s room=%s ip=%s byok=%s", identity, room, ip, bool(user_key))
     return web.json_response({"url": LIVEKIT_URL, "token": jwt, "room": room, "identity": identity})
 
@@ -233,7 +269,8 @@ async def handle_health(_: web.Request) -> web.Response:
 
 
 async def handle_index(_: web.Request) -> web.FileResponse:
-    return web.FileResponse(WEB_DIR / "index.html")
+    # no-store: a pinned SDK version in index.html must reach browsers on the next load.
+    return web.FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-store"})
 
 
 @web.middleware
@@ -251,7 +288,7 @@ async def cors_middleware(request: web.Request, handler):  # type: ignore[no-unt
     if allowed:
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
         response.headers["Vary"] = "Origin"
     if isinstance(response, web.HTTPException):
         raise response
