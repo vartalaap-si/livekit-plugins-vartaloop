@@ -16,11 +16,20 @@ TTSVoices = Literal[
     "hx_sahil",
     "x_becca",
     "x_stanley",
+    "hx6_bela",
+    "hx6_sahil",
+    "hx6_meera_x",
+    "hx6_meera_x_en",
 ]
 """A few of the voice ids. ``GET /v1/voices`` on the API lists every voice with its language,
-gender, model and the expressions it carries; any id from that list is accepted. Ids starting
-``hx_`` are Hinglish v5 Expressive and ``x_`` English (US) Expressive: they take mood, sound and
-pause tags in the text (``<warm> … </warm>``, ``<laughs>``, ``<pause>``)."""
+gender, model and the expressions it carries; any id from that list is accepted.
+
+The expressive voices take mood, sound and pause tags in the text (``<warm> … </warm>``,
+``<laughs>``, ``<pause>``). They come in two naming schemes: the v5 voices are marked by a
+**prefix** — ``hx_`` (Hinglish v5 Expressive) and ``x_`` (English (US) Expressive) — and the
+v6 voices by a **suffix** — ``hx6_<name>_x`` (Hindi) and ``hx6_<name>_x_en`` (English). A plain
+``hx6_<name>`` is the v6 model's neutral voice. The v6 (``hx6_``) voices are served only to an
+admin-owned-org API key."""
 
 TTSExpressions = Literal["neutral", "excited", "sad", "whisper"]
 """Expression of the delivery (the API's ``style`` field). ``neutral`` sends nothing and plays the

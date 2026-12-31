@@ -15,14 +15,16 @@
 """Vartaloop plugin for LiveKit Agents
 
 Hinglish and Indian-language text-to-speech over the Vartaloop API
-(https://docs.vartaloop.ai). See https://docs.livekit.io/agents/integrations/tts/ for
-how TTS plugins fit into an AgentSession.
+(https://docs.vartaloop.ai), and streaming speech-to-text over the Vartaloop STT server
+(``vstt-server``, ``WS /v1/stt/stream``). See https://docs.livekit.io/agents/integrations/
+for how TTS and STT plugins fit into an AgentSession.
 """
 
+from .stt import STT, SpeechStream
 from .tts import TTS, ChunkedStream, SynthesizeStream
 from .version import __version__
 
-__all__ = ["TTS", "ChunkedStream", "SynthesizeStream", "__version__"]
+__all__ = ["STT", "SpeechStream", "TTS", "ChunkedStream", "SynthesizeStream", "__version__"]
 
 from livekit.agents import Plugin
 

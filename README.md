@@ -61,6 +61,22 @@ until its closing tag, never sends a tag on its own (the API refuses a message o
 last sentence. On other voices the tags are removed. Through `stream()` first audio matches a direct WebSocket call (p50 ~70 ms
 on `hx_bela`, ~62 ms on `x_becca` from India).
 
+## Speech to text
+
+The plugin also exports `vartaloop.STT`, a streaming recognizer that talks to a `vstt-server` (`WS /v1/stt/stream`):
+
+```python
+from livekit.plugins import vartaloop
+
+# base_url defaults to $VARTALOOP_STT_URL or ws://localhost:8090; api_key to $VARTALOOP_STT_API_KEY
+stt = vartaloop.STT(language="hi", interim_results=True)
+session = AgentSession(stt=stt, llm=..., tts=...)
+```
+
+It streams 16 kHz PCM and emits interim and final transcripts. The server does no endpointing, so the recognizer sets
+`manual_flush=True` and the agent's VAD and turn detector drive finalize. `language="hi"` transcribes Hindi and Hinglish.
+The `examples/livekit-voice-agent/` demo switches between this and Deepgram from the web page.
+
 ## Examples
 
 - `examples/agent.py` — a room agent speaking Hinglish (`python examples/agent.py console`).
