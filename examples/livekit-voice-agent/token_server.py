@@ -90,6 +90,12 @@ AGENT_NAME = os.getenv("AGENT_NAME", "")
 #: print(Fernet.generate_key().decode())"``). Required for BYOK; without it the body is refused.
 AGENT_SHARED_SECRET = os.getenv("AGENT_SHARED_SECRET", "")
 VARTALOOP_BASE_URL = os.getenv("VARTALOOP_BASE_URL", "https://api.vartaloop.ai")
+
+#: A Vartaloop API key used only to list voices for the page's Voice dropdown (``GET /voices``
+#: below proxies ``GET /v1/voices``). It sees exactly the voices that key may use, so an
+#: admin-owned-org key also lists the v6 ``hx6_`` voices. Unset: the page falls back to its own
+#: built-in voice list. This is never handed to the browser — only the resulting voice list is.
+VARTALOOP_API_KEY = os.getenv("VARTALOOP_API_KEY", "")
 #: Whether a token may be minted without a caller key (the worker then uses its own
 #: ``VARTALOOP_API_KEY``). Off on the public deployment: every conversation must be metered.
 ALLOW_ANONYMOUS = os.getenv("ALLOW_ANONYMOUS", "true").lower() == "true"
@@ -255,10 +261,10 @@ async def handle_token(request: web.Request) -> web.Response:
     if len(room) > 64 or len(identity) > 64:
         raise web.HTTPBadRequest(text="room and identity must be at most 64 characters")
 
-    # Voice / sample rate / speed picked on the page; the agent validates them again.
-    settings = {k: params[k] for k in ("voice", "sample_rate", "speed") if k in params}
+    # Voice / sample rate / speed / STT picked on the page; the agent validates them again.
+    settings = {k: params[k] for k in ("voice", "sample_rate", "speed", "stt") if k in params}
     if len(json.dumps(settings)) > 300:
-        raise web.HTTPBadRequest(text="voice, sample_rate and speed must be short values")
+        raise web.HTTPBadRequest(text="voice, sample_rate, speed and stt must be short values")
     jwt = mint_token(room, identity, user_key, settings)
     logger.info("token for identity=%s room=%s ip=%s byok=%s", identity, room, ip, bool(user_key))
     return web.json_response({"url": LIVEKIT_URL, "token": jwt, "room": room, "identity": identity})
@@ -266,6 +272,44 @@ async def handle_token(request: web.Request) -> web.Response:
 
 async def handle_health(_: web.Request) -> web.Response:
     return web.json_response({"ok": True})
+
+
+#: Voices are cached in memory so the page load does not hit the Vartaloop API every time.
+_voices_cache: dict = {"at": 0.0, "voices": None}
+VOICES_CACHE_TTL = 300.0
+
+
+async def handle_voices(_: web.Request) -> web.Response:
+    """``GET /voices`` -> ``{"voices": [...]}``: the voices the server's ``VARTALOOP_API_KEY`` may
+    use, for the page's Voice dropdown. Returns an empty list (and the page uses its built-in list)
+    when no key is set or the API cannot be reached, so the demo still works offline."""
+    now = time.monotonic()
+    if _voices_cache["voices"] and now - _voices_cache["at"] < VOICES_CACHE_TTL:
+        return web.json_response({"voices": _voices_cache["voices"]})
+    voices: list = []
+    if VARTALOOP_API_KEY:
+        try:
+            async with (
+                aiohttp.ClientSession() as http,
+                http.get(
+                    f"{VARTALOOP_BASE_URL}/v1/voices",
+                    headers={"x-api-key": VARTALOOP_API_KEY},
+                    timeout=aiohttp.ClientTimeout(total=5),
+                ) as resp,
+            ):
+                if resp.status == 200:
+                    data = await resp.json()
+                    if isinstance(data, dict) and isinstance(data.get("voices"), list):
+                        voices = data["voices"]
+                else:
+                    logger.warning("GET /v1/voices replied %s", resp.status)
+        except (aiohttp.ClientError, ValueError) as exc:
+            logger.warning("could not fetch voices: %s", exc)
+    # Only cache a non-empty result, so a transient failure is retried on the next request.
+    if voices:
+        _voices_cache["voices"] = voices
+        _voices_cache["at"] = now
+    return web.json_response({"voices": voices})
 
 
 async def handle_index(_: web.Request) -> web.FileResponse:
@@ -298,6 +342,7 @@ async def cors_middleware(request: web.Request, handler):  # type: ignore[no-unt
 def make_app() -> web.Application:
     app = web.Application(middlewares=[cors_middleware])
     app.router.add_get(f"{ROUTE_PREFIX}/healthz", handle_health)
+    app.router.add_get(f"{ROUTE_PREFIX}/voices", handle_voices)
     app.router.add_get(f"{ROUTE_PREFIX}/token", handle_token)
     app.router.add_post(f"{ROUTE_PREFIX}/token", handle_token)
     if SERVE_STATIC:

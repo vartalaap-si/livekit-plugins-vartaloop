@@ -53,8 +53,17 @@ _SPACES = re.compile(r"[ \t]{2,}")
 
 
 def is_expressive(voice: str) -> bool:
-    """True for a voice that reads tags: ``hx_…`` (Hinglish v5) or ``x_…`` (English (US))."""
-    return voice.startswith(("hx_", "x_"))
+    """True for a voice that reads tags in the text.
+
+    The v5 expressive voices are marked by a prefix — ``hx_…`` (Hinglish) and ``x_…``
+    (English (US)). The v6 model marks its expressive voices with a suffix instead:
+    ``hx6_<name>_x`` (Hindi) and ``hx6_<name>_x_en`` (English), the v6-new twins
+    (``hx6_new_<name>_x``) included, on the same 82-mood / sound / pause tag syntax. A plain
+    v6 voice (``hx6_bela``) carries no tags, so it is not expressive.
+    """
+    if voice.startswith(("hx_", "x_")):
+        return True
+    return voice.startswith("hx6_") and (voice.endswith("_x") or voice.endswith("_x_en"))
 
 
 def expression_mood(expression: str) -> str | None:

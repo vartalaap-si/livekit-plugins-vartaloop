@@ -3,7 +3,7 @@
 A complete, runnable voice assistant you can talk to from your browser:
 
 ```
-browser mic ─▶ LiveKit room ─▶ Silero VAD ─▶ Deepgram STT ─▶ Claude (or OpenAI) ─▶ Vartaloop TTS ─▶ browser speaker
+browser mic ─▶ LiveKit room ─▶ Silero VAD ─▶ Deepgram / Vartaloop STT ─▶ Claude (or OpenAI) ─▶ Vartaloop TTS ─▶ browser speaker
 ```
 
 Three small pieces, all in this folder:
@@ -12,11 +12,14 @@ Three small pieces, all in this folder:
 |---|---|
 | [`agent.py`](agent.py) | the LiveKit Agents worker: STT → LLM → TTS, with Vartaloop as the voice |
 | [`token_server.py`](token_server.py) | mints a room token for the browser and serves the web page (one URL) |
-| [`web/`](web/) | the client: Connect button, mic, agent audio, live transcript, typed fallback |
+| [`web/`](web/) | the client: Connect button, mic, agent audio, live transcript, typed fallback, and STT / voice / speed pickers |
 
 The TTS is the [`livekit-plugins-vartaloop`](../../README.md) plugin: as the LLM writes, each finished sentence is sent
 to `api.vartaloop.ai` over one pooled WebSocket and its audio plays while the next sentence is still being written.
-Default voice is `sahil` at speed 1.1 (Hinglish and Indian English); `kiara` and `kevin` are the English voices.
+The default voice is `hx_bela`, an expressive voice that honours the mood, pause and sound tags the system prompt uses
+(`<warm>…</warm>`, `<pause>`, `<laughs>`); `kiara` and `kevin` are the English voices. The same plugin also ships a
+**Vartaloop STT** (`vartaloop.STT`). The web page's pickers choose the STT (Deepgram or Vartaloop), the voice and the
+speed per conversation — see [Speech to text: Deepgram or Vartaloop](#speech-to-text-deepgram-or-vartaloop).
 
 ## Prerequisites
 
@@ -61,13 +64,13 @@ python token_server.py          # 3. token server + web page on http://localhost
 ```
 
 Then open **http://localhost:8080**, press **Connect & talk**, allow the microphone. Within a second or two the agent
-joins the room and greets you in Sahil's voice. Say anything, for example:
+joins the room and greets you in the default voice. Say anything, for example:
 
 - *"What can you do?"*
 - *"Tell me about Mumbai in two sentences."*
 - *"मुझे एक joke सुनाओ"* or *"Mumbai ke baare mein do line mein batao"*
 
-The transcript panel shows your words as Deepgram hears them and the agent's reply as it is spoken. If you have no
+The transcript panel shows your words as the STT hears them and the agent's reply as it is spoken. If you have no
 microphone, type in the box at the bottom: the message goes through the same LLM → TTS path.
 
 ### Try it without a browser
@@ -82,16 +85,20 @@ Everything is an environment variable (`.env` is read on start-up; see [`.env.ex
 | variable | default | notes |
 |---|---|---|
 | `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | `ws://localhost:7880` / `devkey` / `secret` | the `--dev` server's placeholder values; replace with your Cloud project's |
-| `DEEPGRAM_API_KEY` | — | required |
+| `STT_PROVIDER` | `deepgram` | `deepgram` or `vartaloop`; the page's STT picker overrides it per conversation |
+| `DEEPGRAM_API_KEY` | — | required for Deepgram STT |
 | `DEEPGRAM_LANGUAGE` | `hi` | Hindi model; transcribes Hinglish with its English words (measured). `en` / `en-IN` for English-only callers. `multi` dropped a Hindi sentence in our test. |
+| `VARTALOOP_STT_URL` | `ws://localhost:8090` | WebSocket base URL of a `vstt-server` (Vartaloop STT); the agent connects to `{url}/v1/stt/stream` |
+| `VARTALOOP_STT_LANGUAGE` | `hi` | transcription language for Vartaloop STT |
+| `VARTALOOP_STT_API_KEY` | — | only if the `vstt-server` needs a key (`--api-keys`); sent as `x-api-key` |
 | `LLM_PROVIDER` | `anthropic` | `anthropic` (Claude) or `openai`; only that provider's key is needed |
 | `ANTHROPIC_API_KEY` | — | required when `LLM_PROVIDER=anthropic` |
 | `ANTHROPIC_MODEL` | `claude-opus-5-5` | best answers; `claude-haiku-5-5` for the fastest first token (measured below) |
 | `OPENAI_API_KEY` | — | required when `LLM_PROVIDER=openai` |
 | `OPENAI_MODEL` | `gpt-4o-mini` | any chat model; faster is better for voice |
-| `VARTALOOP_API_KEY` | — | required; from the Vartaloop portal |
-| `VARTALOOP_VOICE` | `sahil` | `saanvi`, `meera`, `mahesh`, `ananya`, `arjun` (Hinglish / Indian English), `kiara`, `kevin` (English) |
-| `VARTALOOP_SPEED` | `1.1` | 0.5–2.0, pitch preserved |
+| `VARTALOOP_API_KEY` | — | required; from the Vartaloop portal. Also lets the token server list voices for the page (`GET /voices`) |
+| `VARTALOOP_VOICE` | `hx_bela` | expressive v5 voice (mood/pause/sound tags). Also `sahil` / `saanvi` (Hinglish), `hx6_*` (v6 live), `kiara` / `kevin` (English); the page lists them all |
+| `VARTALOOP_SPEED` | `1.0` | 0.5–2.0, pitch preserved |
 | `AGENT_INSTRUCTIONS` / `AGENT_GREETING` | see `agent.py` | the system prompt and the first sentence |
 
 ### Hinglish
@@ -102,6 +109,25 @@ handled a pure-English question in the same session too. nova-3's `multi` mode d
 test, so use `hi` for Hinglish and `en` / `en-IN` only for English-only callers. Keep a Hinglish voice (`sahil`,
 `saanvi`, …); the English voices read Devanagari poorly.
 
+### Speech to text: Deepgram or Vartaloop
+
+Two STT backends are wired in; the page's **STT** picker chooses per conversation and the choice rides in the
+agent-dispatch metadata. The default is **Deepgram**, so nothing changes unless you pick Vartaloop:
+
+- **Deepgram** (`deepgram.STT`, `nova-3`) — the measured default above. Cloud, no extra infrastructure.
+- **Vartaloop** (`vartaloop.STT`) — streams 16 kHz PCM to a `vstt-server` over `WS {VARTALOOP_STT_URL}/v1/stt/stream`
+  and emits interim and final transcripts. The server does **no** endpointing; the agent's VAD and turn detector drive
+  finalize (the plugin sets `manual_flush=True`, so the framework sends `finalize` on end of turn). Point
+  `VARTALOOP_STT_URL` at a server you run locally (`ws://localhost:8090`) or reach over an SSH tunnel.
+
+To host the public demo with Vartaloop STT selectable, two deployment-side steps remain (out of scope for this example,
+and gated on infrastructure access):
+
+1. **Reach the STT server from the agent.** The production agent runs on GKE; the `vstt-server` (a c3 VM today) must be
+   reachable from it and `VARTALOOP_STT_URL` set to that address. This is a networking change on the deployment, not in
+   this repo.
+2. **Redeploy the demo** with the updated agent image and `web/`, so the STT picker and the v6 voices go live.
+
 ## How the pieces talk to each other
 
 1. The browser asks `GET /token`. `token_server.py` signs a JWT with your LiveKit secret that allows joining one room
@@ -109,7 +135,7 @@ test, so use `hi` for Hinglish and `en` / `en-IN` only for English-only callers.
 2. The browser connects, publishes its microphone, and registers a handler for the `lk.transcription` text-stream topic.
 3. The LiveKit server sees a new room and dispatches the worker (`lk agent dev` registered it). The worker runs
    `entrypoint()`: builds the `AgentSession`, opens the Vartaloop WebSocket (`tts.prewarm()`), joins, and says the greeting.
-4. Each user turn: VAD detects end of speech → Deepgram returns the transcript → Claude (or OpenAI) streams a reply → the plugin
+4. Each user turn: VAD detects end of speech → the chosen STT returns the transcript → Claude (or OpenAI) streams a reply → the plugin
    cuts it into sentences and streams each to Vartaloop → 24 kHz PCM frames go onto the agent's audio track.
 5. The agent publishes transcripts for both sides. User segments carry `lk.transcribed_track_id`; the client uses that
    to put them on the right. Segments update in place by `lk.segment_id`, so the agent's bubble grows as it speaks.
@@ -181,6 +207,7 @@ load-balancer path rule.
 | Agent log: `429 … Your account is not active` from OpenAI | the key is valid but the OpenAI account has no active billing. Fix billing, or set `LLM_PROVIDER=anthropic`. |
 | Agent hears nothing you say | check the browser's mic permission and that **Mute mic** is not toggled. In the agent log, Deepgram should print interim transcripts as you speak. |
 | Hindi comes out as English nonsense, or a Hindi sentence is never transcribed | `DEEPGRAM_LANGUAGE` is `en` or `multi`; set `hi`. |
+| Vartaloop STT picked but no transcripts appear | the `vstt-server` is unreachable at `VARTALOOP_STT_URL`; the agent log shows the WebSocket connect error. Check it is up and `{url}/v1/stt/stream` is reachable (locally or over the tunnel). |
 | The agent interrupts itself | you are on speakers without echo cancellation; use headphones. The client requests `echoCancellation: true`, but some devices ignore it. |
 | `token server replied 500` | `LIVEKIT_API_KEY`/`LIVEKIT_API_SECRET` not set for `token_server.py`; it refuses to start without them. |
 | `livekit-server --dev` and the browser are on different machines | the browser must reach `LIVEKIT_URL` itself; use the server's LAN address or LiveKit Cloud. |

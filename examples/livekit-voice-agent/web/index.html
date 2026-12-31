@@ -13,7 +13,7 @@
     <main class="app">
       <header class="header">
         <h1>Vartaloop voice agent</h1>
-        <p class="sub">Speaks Hindi, Hinglish and English · LiveKit · Deepgram STT · Sarvam LLM · Vartaloop TTS</p>
+        <p class="sub">Speaks Hindi, Hinglish and English · LiveKit · Deepgram / Vartaloop STT · Vartaloop TTS</p>
       </header>
 
       <!-- Connection state: text + a coloured dot. Driven from app.js. -->
@@ -22,52 +22,27 @@
         <span id="status-text">Not connected</span>
       </section>
 
-      <!-- Voice, model and output sample rate. Voice and speed switch live; the sample
-           rate is fixed per session, so changing it reconnects. -->
+      <!-- STT, voice and output sample rate. Voice and speed switch live; the STT and the sample
+           rate are fixed per session, so changing either reconnects. The Voice list is filled by
+           app.js from the token server's /voices (falling back to a built-in list). -->
       <section class="settings">
-        <label>Model
+        <label>STT
+          <select id="stt">
+            <option value="deepgram" selected>Deepgram</option>
+            <option value="vartaloop">Vartaloop (our STT)</option>
+          </select>
+        </label>
+        <label>Voice set
           <select id="model">
-            <option value="v5" selected>Hinglish v5 (expressive)</option>
-            <option value="v4">Hinglish v4 (live default)</option>
+            <option value="all" selected>All</option>
+            <option value="v6">Hinglish v6</option>
+            <option value="v5">Hinglish v5 · expressive</option>
+            <option value="v4">Hinglish v4 / base</option>
+            <option value="en">English</option>
           </select>
         </label>
         <label>Voice
-          <select id="voice">
-            <optgroup label="Female · v4 and v5">
-              <option value="bela" selected>Bela</option>
-              <option value="saanvi">Saanvi</option>
-              <option value="charu">Charu</option>
-              <option value="meera">Meera</option>
-              <option value="mahi">Mahi</option>
-              <option value="mitali">Mitali</option>
-              <option value="manasi">Manasi</option>
-              <option value="madhavi">Madhavi</option>
-              <option value="mohini">Mohini</option>
-              <option value="malvika">Malvika</option>
-              <option value="mansi">Mansi</option>
-              <option value="mukta">Mukta</option>
-            </optgroup>
-            <optgroup label="Male · v4 and v5">
-              <option value="sahil">Sahil</option>
-              <option value="barun">Barun</option>
-              <option value="manav">Manav</option>
-              <option value="mohan">Mohan</option>
-              <option value="mihir">Mihir</option>
-              <option value="madhav">Madhav</option>
-              <option value="mayank">Mayank</option>
-              <option value="manish">Manish</option>
-              <option value="mukul">Mukul</option>
-              <option value="mohit">Mohit</option>
-              <option value="milan">Milan</option>
-              <option value="mahesh">Mahesh</option>
-            </optgroup>
-            <optgroup label="v5 only">
-              <option value="gautam" data-v5only="1">Gautam (m)</option>
-              <option value="gauri" data-v5only="1">Gauri (f)</option>
-              <option value="diya" data-v5only="1">Diya (f)</option>
-              <option value="arnav" data-v5only="1">Arnav (m)</option>
-            </optgroup>
-          </select>
+          <select id="voice"><!-- filled by app.js (dynamic /voices, else built-in list) --></select>
         </label>
         <label>Sample rate
           <select id="sample-rate">
@@ -117,6 +92,6 @@
 
     <!-- Pinned LiveKit JS SDK. Exposes the global `LivekitClient`. 2.9.9 matches the local livekit-server 1.8.4 (protocol 15): 2.23 timed out negotiating with it and dropped the call every ~15 s. -->
     <script src="https://cdn.jsdelivr.net/npm/livekit-client@2.9.9/dist/livekit-client.umd.min.js"></script>
-    <script src="app.js?v=2"></script>
+    <script src="app.js?v=3"></script>
   </body>
 </html>

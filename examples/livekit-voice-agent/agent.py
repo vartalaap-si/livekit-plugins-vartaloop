@@ -57,12 +57,14 @@ logger = logging.getLogger("vartaloop-voice-agent")
 # on a laptop, in Docker, or on LiveKit Cloud. See ``.env.example`` for the full list.
 # ---------------------------------------------------------------------------------------
 
-#: Vartaloop voice. ``sahil`` and ``saanvi`` speak Hinglish and Indian English; ``kiara``
-#: and ``kevin`` are the English voices. Any id returned by ``GET /v1/voices`` works.
-VOICE = os.getenv("VARTALOOP_VOICE", "sahil")
+#: Vartaloop voice. The default is an expressive Hinglish voice (``hx_…``) so the mood, sound and
+#: pause tags the LLM writes (see SYSTEM_PROMPT) are performed instead of read out. ``hx_bela`` and
+#: ``hx_sahil`` are Hinglish v5 Expressive. The v6 voices (``hx6_…``, expressive ``hx6_…_x``) sound
+#: better still but are served only to an admin-owned-org key. Any id from ``GET /v1/voices`` works.
+VOICE = os.getenv("VARTALOOP_VOICE", "hx_bela")
 
-#: Speaking rate, 0.5–2.0, pitch preserved. 1.1 is the showcase setting for ``sahil``.
-SPEED = float(os.getenv("VARTALOOP_SPEED", "1.1"))
+#: Speaking rate, 0.5–2.0, pitch preserved. 1.0 keeps the expressive voice's natural pacing.
+SPEED = float(os.getenv("VARTALOOP_SPEED", "1.0"))
 
 #: Vartaloop API base. The public API by default; a deployment that sits next to a Vartaloop
 #: server can point this at it directly (same node or same network) and skip the public hop.
@@ -73,6 +75,19 @@ VARTALOOP_BASE_URL = os.getenv("VARTALOOP_BASE_URL", "https://api.vartaloop.ai")
 #: Measured: nova-3's ``multi`` mode dropped a plain Hindi sentence outright, so it is not the
 #: default. ``en`` or ``en-IN`` for English-only callers.
 DEEPGRAM_LANGUAGE = os.getenv("DEEPGRAM_LANGUAGE", "hi")
+
+#: Which STT transcribes the caller: ``deepgram`` (default) or ``vartaloop`` (our own
+#: ``vstt-server``). The page picks it per session; this is the fallback when it sends nothing.
+#: Deepgram is the default so the demo keeps working when the Vartaloop STT is not reachable.
+STT_PROVIDER = os.getenv("STT_PROVIDER", "deepgram").lower()
+
+#: Where the Vartaloop STT server listens. It has no public endpoint yet (exposing it to the
+#: demo is a separate, deliberate step), so this defaults to a local server or an SSH tunnel to
+#: the box that runs it. The plugin appends ``/v1/stt/stream``. ``http(s)`` is rewritten to ``ws(s)``.
+VARTALOOP_STT_URL = os.getenv("VARTALOOP_STT_URL", "ws://localhost:8090")
+
+#: Language for the Vartaloop STT: ``hi`` (Hindi / Hinglish, default), ``en`` or ``auto``.
+VARTALOOP_STT_LANGUAGE = os.getenv("VARTALOOP_STT_LANGUAGE", "hi")
 
 #: Which LLM writes the replies: ``anthropic`` (Claude) or ``openai``. Both plugins stream
 #: tokens, so the first sentence reaches Vartaloop before the reply is finished either way.
@@ -89,14 +104,31 @@ ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-opus-5-5")
 #: OpenAI model for ``LLM_PROVIDER=openai``.
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 
-#: What the agent is. Short sentences and no lists: everything it writes is spoken aloud.
+#: What the agent is. Short sentences and no lists: everything it writes is spoken aloud. On an
+#: expressive voice (``hx_…`` / ``hx6_…_x``) the mood, sound and pause tags below are performed by
+#: the voice; on a plain voice the plugin strips them, so the prompt works either way.
 SYSTEM_PROMPT = os.getenv(
     "AGENT_INSTRUCTIONS",
-    "You are a friendly voice assistant built with Vartaloop text-to-speech. "
-    "You are talking, not typing: answer in one to three short spoken sentences, "
-    "never use lists, markdown, emojis or URLs, and read numbers out as words. "
-    "If the user speaks Hindi or Hinglish, reply in natural Hinglish (Hindi in "
-    "Devanagari with everyday English words). Otherwise reply in English.",
+    """You are a warm, natural Hinglish voice assistant speaking through an expressive Vartaloop voice. You are talking, not typing.
+
+How you talk:
+- Reply in one to three short, spoken sentences. Never use lists, markdown, emojis or URLs, and read numbers out as words.
+- If the user speaks Hindi or Hinglish, reply in natural Hinglish — Hindi in Devanagari with the everyday English words people really mix in. Otherwise reply in English.
+- Sound like a real person thinking out loud. Where it feels natural, open with a small filler or acknowledgement: "हम्म,", "अच्छा,", "देखिए,", "अरे,", "umm,", "right,". Don't force one every time.
+
+Expressive tags — write them in your reply and the voice performs them:
+- Mood: wrap a phrase to colour it, e.g. <warm> … </warm>. Useful moods: warm, calm, reassuring, cheerful, excited, curious, hesitant, apologetic, playful, empathetic, confident, serious. Always close every mood you open. Add <very> or <slightly> just before a mood to dial it: <very> <excited> … </excited>.
+- Sounds, as a single tag at the moment they happen: <laughs>, <chuckles>, <sighs>, <breath>, <gasps>.
+- Pauses: <pause> for a short beat, <longpause> for a longer one.
+Use tags sparingly and naturally — a little mood on a phrase, an occasional <pause> or <laughs>. Do not tag every word, and never say a tag out loud.
+
+Examples of the style (match the tagging, keep it this light):
+User: Mera order abhi tak nahi aaya.
+You: <reassuring> अरे, बिल्कुल देखती हूँ. </reassuring> <pause> आपका order kal shaam तक deliver हो जाएगा, tracking link मैंने SMS कर दिया है.
+User: Yeh plan thoda mehenga lag raha hai.
+You: <empathetic> हम्म, समझ सकती हूँ. </empathetic> देखिए, <calm> अगर आप yearly लेते हैं तो बीस परसेंट बच जाता है. </calm>
+User: Tell me something fun.
+You: <playful> Okay, here's a good one. </playful> <pause> Honey never really spoils — <chuckles> they found three-thousand-year-old honey that was still edible.""",
 )
 
 #: Explicit dispatch name. Empty (local default): the worker joins every new room on the
@@ -119,10 +151,12 @@ GOODBYE = os.getenv(
     "That is all the time I have for this demo. Thanks for talking to me, bye!",
 )
 
-#: Spoken as soon as the user joins, so they hear the voice before they say anything.
+#: Spoken as soon as the user joins, so they hear the voice before they say anything. The mood
+#: tag is performed on an expressive voice and stripped on a plain one.
 GREETING = os.getenv(
     "AGENT_GREETING",
-    "Hi, I am your Vartaloop assistant. Ask me anything, in English or Hinglish.",
+    "<cheerful> नमस्ते! मैं आपकी Vartaloop assistant हूँ. </cheerful> "
+    "<pause> कुछ भी पूछिए — Hindi, Hinglish या English, जो भी comfortable हो.",
 )
 
 
@@ -157,6 +191,31 @@ def build_llm() -> anthropic.LLM | openai.LLM:
     )
 
 
+def build_stt(provider: str) -> deepgram.STT | vartaloop.STT:
+    """Pick the STT from the page's choice (``deepgram`` or ``vartaloop``).
+
+    Both stream interim transcripts, which is what the turn detector and preemptive generation
+    feed on. Deepgram does its own end-of-speech detection; the Vartaloop STT does not, so its
+    plugin finalizes on the framework's flush (VAD + turn detector) instead — same session wiring.
+    """
+    if provider == "vartaloop":
+        return vartaloop.STT(
+            language=VARTALOOP_STT_LANGUAGE,
+            base_url=VARTALOOP_STT_URL,
+            interim_results=True,
+        )
+    # interim_results + no_delay: Deepgram streams partial transcripts as the user speaks.
+    # endpointing_ms is Deepgram's own silence trigger; kept short because the turn detector,
+    # not Deepgram, decides the turn.
+    return deepgram.STT(
+        model="nova-3",
+        language=DEEPGRAM_LANGUAGE,
+        interim_results=True,
+        no_delay=True,
+        endpointing_ms=25,
+    )
+
+
 def prewarm(proc: JobProcess) -> None:
     """Load the VAD model once per worker process.
 
@@ -177,8 +236,8 @@ SAMPLE_RATES = (8000, 16000, 24000)
 
 
 def session_settings(ctx: JobContext) -> dict:
-    """Voice / sample rate / speed the page chose, from the dispatch metadata (local demo UI)."""
-    out: dict = {"voice": VOICE, "sample_rate": 24000, "speed": SPEED}
+    """Voice / sample rate / speed / STT the page chose, from the dispatch metadata (demo UI)."""
+    out: dict = {"voice": VOICE, "sample_rate": 24000, "speed": SPEED, "stt": STT_PROVIDER}
     if not ctx.job.metadata:
         return out
     try:
@@ -188,6 +247,9 @@ def session_settings(ctx: JobContext) -> dict:
     voice = meta.get("voice")
     if isinstance(voice, str) and 0 < len(voice) <= 40 and voice.replace("_", "").isalnum():
         out["voice"] = voice
+    stt_choice = meta.get("stt")
+    if isinstance(stt_choice, str) and stt_choice.lower() in ("deepgram", "vartaloop"):
+        out["stt"] = stt_choice.lower()
     try:
         rate = int(meta.get("sample_rate", 24000))
         if rate in SAMPLE_RATES:
@@ -224,8 +286,9 @@ async def entrypoint(ctx: JobContext) -> None:
     user_key = caller_vartaloop_key(ctx)
     chosen = session_settings(ctx)
     logger.info(
-        "joining room %s with voice=%s speed=%s sample_rate=%s byok=%s",
+        "joining room %s with stt=%s voice=%s speed=%s sample_rate=%s byok=%s",
         ctx.room.name,
+        chosen["stt"],
         chosen["voice"],
         chosen["speed"],
         chosen["sample_rate"],
@@ -247,16 +310,9 @@ async def entrypoint(ctx: JobContext) -> None:
 
     session = AgentSession(
         vad=ctx.proc.userdata["vad"],
-        # interim_results + no_delay: Deepgram streams partial transcripts as the user speaks,
-        # which is what preemptive generation below feeds on. endpointing_ms is Deepgram's own
-        # silence trigger; kept short because the turn detector, not Deepgram, decides the turn.
-        stt=deepgram.STT(
-            model="nova-3",
-            language=DEEPGRAM_LANGUAGE,
-            interim_results=True,
-            no_delay=True,
-            endpointing_ms=25,
-        ),
+        # Deepgram (default) or our own Vartaloop STT, chosen on the page. Both stream interim
+        # transcripts for the turn detector and preemptive generation; see build_stt.
+        stt=build_stt(chosen["stt"]),
         llm=build_llm(),
         tts=tts,
         turn_handling=TurnHandlingOptions(
