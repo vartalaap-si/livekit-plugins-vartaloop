@@ -11,7 +11,6 @@ import {
   ConnectionPool,
   DEFAULT_API_CONNECT_OPTIONS,
   Future,
-  asError,
   log,
   shortuuid,
   stream,
@@ -23,6 +22,16 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { type RawData, WebSocket } from 'ws';
+import {
+  DEFAULT_BASE_URL,
+  authHeaders,
+  connectWebSocket,
+  headerValue,
+  safeCloseWebSocket,
+  statusError,
+  toBuffer,
+  toRetryableConnectionError,
+} from './connection.js';
 import type {
   TTSDigits,
   TTSExpressions,
@@ -33,10 +42,10 @@ import type {
 } from './models.js';
 import { TagCarry, expressionMood, isExpressive, stripTags } from './tags.js';
 
-const DEFAULT_BASE_URL = 'https://api.vartaloop.ai';
 // How the sender waits for the base stream's per-segment metrics mark (see sendTask).
 const METRICS_MARK_POLL_MS = 5;
 const METRICS_MARK_GRACE_MS = 200;
+// Reported for metrics; the voice picks the model on the server, the API has no model field.
 const DEFAULT_MODEL: TTSModels = 'narad';
 const DEFAULT_VOICE: TTSVoices = 'saanvi';
 const API_KEY_ENV = 'VARTALOOP_API_KEY';
@@ -45,8 +54,7 @@ const NUM_CHANNELS = 1;
 // A segment that had audio always ends on a final frame. When its last utterance delivered no
 // PCM (text that normalises to nothing), this many samples of silence carry the final marker.
 const FINAL_MARKER_SAMPLES = 240; // 10 ms at 24 kHz
-const USER_AGENT = `agents-plugin-vartaloop/${__PACKAGE_VERSION__}`;
-// A pooled socket is reopened after this long so one call cannot pin a connection forever.
+// A pooled socket that was not used for this long is reopened.
 const MAX_SESSION_DURATION_MS = 300_000;
 // Wall-time ceiling for one REST request (the server's own per-request limit is 120 s).
 const HTTP_TOTAL_TIMEOUT_MS = 120_000;
@@ -65,22 +73,22 @@ const currentOptions = new WeakMap<TTS, TTSOptions>();
  */
 export interface TTSOptions {
   /**
-   * The model family. The API has no model field: the value names the model in metrics and logs.
+   * The model family, for metrics and logs only.
    * @defaultValue 'narad'
    */
   model: TTSModels | string;
   /**
    * The voice id. The voice decides the language and the model: Hinglish text to a Hinglish voice,
-   * English text to an English one. Voices starting `hx_` (Hinglish v5 Expressive, e.g. `hx_bela`,
-   * `hx_sahil`) and `x_` (English (US) Expressive, e.g. `x_becca`, `x_stanley`) take direction as
-   * tags in the text: `<warm> … </warm>`, `<laughs>`, `<pause>`. `GET /v1/voices` lists the ids.
+   * English text to an English one. Voices starting `hx6_` (Hinglish v6, e.g. `hx6_bela`) and `x_`
+   * (English (US), e.g. `x_becca`) take direction as tags in the text:
+   * `<cheerful> … </cheerful>`, `<laughs>`, `<pause>`. `GET /v1/voices` lists the ids.
    * @defaultValue 'saanvi'
    */
   voice: TTSVoices | string;
   /**
    * Delivery of the voice: `neutral`, `excited`, `sad` or `whisper`. A voice without that
-   * expression plays neutral. On an expressive voice it is sent as a mood tag around every sentence
-   * that has no mood of its own, and any of the 82 moods is accepted (`warm`, `calm`, ...).
+   * expression plays neutral; any other name is refused. On an expressive voice it is a mood
+   * around every sentence that has none of its own, and any mood is accepted.
    * @defaultValue 'neutral'
    */
   expression: TTSExpressions | string;
@@ -113,7 +121,8 @@ export interface TTSOptions {
    */
   raw: boolean;
   /**
-   * Output sample rate. The API produces 24 kHz audio; this must be 24000.
+   * Output sample rate: 24000 (the model's own), 16000 or 8000, resampled on the server. Fixed
+   * for the life of the TTS.
    * @defaultValue 24000
    */
   sampleRate: number;
@@ -146,6 +155,17 @@ const defaultTTSOptions: TTSOptions = {
 
 const DIGITS: readonly string[] = ['auto', 'hi', 'mixed', 'en'];
 const PROFILES: readonly string[] = ['default', 'telephony'];
+const EXPRESSIONS: readonly string[] = ['neutral', 'excited', 'sad', 'whisper'];
+const ROMAN_HINDI: readonly string[] = ['auto', 'off'];
+const SAMPLE_RATES: readonly number[] = [8000, 16000, 24000];
+
+/**
+ * Whether `text` has something to say: the API answers 400 `nothing to say after normalisation`
+ * to an utterance of punctuation alone.
+ *
+ * @internal
+ */
+export const _hasSpeech = (text: string): boolean => /[\p{L}\p{N}]/u.test(text);
 
 const checkOptions = (opts: TTSOptions) => {
   if (opts.speed !== undefined && !(opts.speed >= 0.5 && opts.speed <= 2.0)) {
@@ -160,26 +180,28 @@ const checkOptions = (opts: TTSOptions) => {
   if (opts.profile !== undefined && !PROFILES.includes(opts.profile)) {
     throw new Error('profile must be default or telephony');
   }
-  if (opts.romanHindi !== undefined && !['auto', 'off'].includes(opts.romanHindi)) {
+  if (opts.romanHindi !== undefined && !ROMAN_HINDI.includes(opts.romanHindi)) {
     throw new Error('romanHindi must be auto or off');
   }
   if (isExpressive(opts.voice)) {
     expressionMood(opts.expression); // an expression with no matching mood is refused here
+  } else if (!EXPRESSIONS.includes(opts.expression)) {
+    // the API answers 400 `unknown style` for every request: refuse it up front
+    throw new Error(`expression must be one of ${EXPRESSIONS.join(', ')}`);
   }
 };
 
-/** The mood that plays `expression` on an expressive voice (`undefined` on the others). */
-const moodOf = (opts: TTSOptions): string | undefined =>
-  isExpressive(opts.voice) ? expressionMood(opts.expression) : undefined;
-
 /**
- * One whole text for `POST /v1/tts`: the expression as a mood on an expressive voice, the tags
- * removed on a voice that would read them out as words.
+ * The text to send: on an expressive voice with the moods that are still open and the expression
+ * as a mood, on the others without the tags, which they would read out as words. Empty when it is
+ * nothing but tags.
  *
  * @internal
  */
-export const _prepareText = (opts: TTSOptions, text: string): string =>
-  isExpressive(opts.voice) ? new TagCarry().prepare(text, moodOf(opts)) ?? text : stripTags(text);
+export const _prepareText = (opts: TTSOptions, text: string, carry: TagCarry): string =>
+  isExpressive(opts.voice)
+    ? carry.prepare(text, expressionMood(opts.expression)) ?? ''
+    : stripTags(text);
 
 /** A server event on the WebSocket; binary frames carry the audio itself. */
 interface ServerEvent {
@@ -223,15 +245,15 @@ export class TTS extends tts.TTS {
    */
   constructor(opts: Partial<TTSOptions> = {}) {
     const resolvedOpts: TTSOptions = { ...defaultTTSOptions, ...opts };
-    super(SAMPLE_RATE, NUM_CHANNELS, { streaming: true, alignedTranscript: false });
+    super(resolvedOpts.sampleRate, NUM_CHANNELS, { streaming: true, alignedTranscript: false });
 
     if (!resolvedOpts.apiKey) {
       throw new Error(
         `Vartaloop API key is required, whether as an argument or as $${API_KEY_ENV}`,
       );
     }
-    if (resolvedOpts.sampleRate !== SAMPLE_RATE) {
-      throw new Error(`Vartaloop TTS produces ${SAMPLE_RATE} Hz audio; sampleRate must be it`);
+    if (!SAMPLE_RATES.includes(resolvedOpts.sampleRate)) {
+      throw new Error('sampleRate must be 24000, 16000 or 8000');
     }
     resolvedOpts.baseUrl = resolvedOpts.baseUrl.replace(/\/+$/, '');
     checkOptions(resolvedOpts);
@@ -266,8 +288,8 @@ export class TTS extends tts.TTS {
         `Vartaloop API key is required, whether as an argument or as $${API_KEY_ENV}`,
       );
     }
-    if (next.sampleRate !== SAMPLE_RATE) {
-      throw new Error(`Vartaloop TTS produces ${SAMPLE_RATE} Hz audio; sampleRate must be it`);
+    if (next.sampleRate !== this.#opts.sampleRate) {
+      throw new Error('sampleRate is fixed for the life of the TTS; create a new one to change it');
     }
     next.baseUrl = next.baseUrl.replace(/\/+$/, '');
     checkOptions(next);
@@ -365,7 +387,8 @@ export class ChunkedStream extends tts.ChunkedStream {
   protected async run() {
     const requestId = shortuuid();
     const bstream = new AudioByteStream(this.#opts.sampleRate, NUM_CHANNELS);
-    const body = _toVartaloopBody(this.#opts, _prepareText(this.#opts, this.#text), requestId);
+    const text = _prepareText(this.#opts, this.#text, new TagCarry()) || this.#text;
+    const body = _toVartaloopBody(this.#opts, text, requestId);
     body.stream = true;
     const payload = JSON.stringify(body);
 
@@ -543,6 +566,10 @@ export class SynthesizeStream extends tts.SynthesizeStream {
    */
   updateOptions(opts: Partial<TTSOptions>) {
     const next = { ...this.#opts, ...this.#overrides, ...opts };
+    if (next.sampleRate !== this.#opts.sampleRate) {
+      // the audio of this stream is framed at the TTS's rate
+      throw new Error('sampleRate is fixed for the life of the TTS; create a new one to change it');
+    }
     checkOptions(next);
     this.#overrides = { ...this.#overrides, ...opts };
   }
@@ -669,7 +696,9 @@ export class SynthesizeStream extends tts.SynthesizeStream {
             tokenizer.flush();
             continue;
           }
-          tokenizer.pushText(data);
+          // The tokenizer does not know the danda that ends a Hindi sentence, and would hold the
+          // whole reply back until the LLM is done with it. It does know a line break.
+          tokenizer.pushText(data.replace(/[।॥]/g, '$&\n'));
         }
       } finally {
         tokenizer.endInput();
@@ -745,11 +774,8 @@ export class SynthesizeStream extends tts.SynthesizeStream {
           if (!event.token.trim()) continue;
           const segment = stableSegment(event.segmentId || requestId);
           lastSegment = segment;
-          const sentenceOpts = this.#utteranceOptions();
-          const text = isExpressive(sentenceOpts.voice)
-            ? tagCarry.prepare(event.token.trim(), moodOf(sentenceOpts)) ?? ''
-            : stripTags(event.token.trim());
-          if (!text) continue;
+          const text = _prepareText(this.#utteranceOptions(), event.token.trim(), tagCarry);
+          if (!_hasSpeech(text)) continue;
           if (!(await sendUtterance(text, segment))) break;
         }
         // Sounds after the last sentence (`… hai. <laughs>`), or a reply of only sounds: the
@@ -884,8 +910,8 @@ export class SynthesizeStream extends tts.SynthesizeStream {
           let event: ServerEvent;
           try {
             event = JSON.parse(toBuffer(raw.data).toString('utf8')) as ServerEvent;
-          } catch (parseErr) {
-            this.#logger.warn({ parseErr }, 'Failed to parse Vartaloop message');
+          } catch (error) {
+            this.#logger.warn({ error }, 'Failed to parse Vartaloop message');
             continue;
           }
 
@@ -1010,6 +1036,8 @@ export class SynthesizeStream extends tts.SynthesizeStream {
       if (utteranceError) throw utteranceError;
     } catch (e) {
       if (this.abortSignal.aborted) {
+        // the pool has closed the socket; open the next one before the next reply needs it
+        this.#pool.prewarm();
         return;
       }
       const error = e instanceof APIError ? e : toRetryableConnectionError(e);
@@ -1049,266 +1077,11 @@ const asFinalError = (error: APIError): APIError => {
   return new APIConnectionError({ message: error.message, options: { retryable: false } });
 };
 
-const authHeaders = (apiKey: string): Record<string, string> => ({
-  Authorization: `Bearer ${apiKey}`,
-  'User-Agent': USER_AGENT,
-});
-
-const headerValue = (value: string | string[] | undefined): string | undefined =>
-  Array.isArray(value) ? value[0] : value;
-
-const toBuffer = (data: RawData): Buffer => {
-  if (Buffer.isBuffer(data)) return data;
-  if (Array.isArray(data)) return Buffer.concat(data);
-  return Buffer.from(data);
-};
-
-/**
- * An API error with the server's status. `APIStatusError` decides what is retryable: 5xx (503 is
- * every worker busy, retry after `Retry-After`), 408 and 429 are; the other 4xx (bad text, voice,
- * key, credits) are not.
- */
-const statusError = (
-  status: number,
-  message: string,
-  { requestId, retryAfter }: { requestId: string | null; retryAfter?: string | number },
-): APIStatusError => {
-  let body: object | string = message;
-  try {
-    const parsed: unknown = JSON.parse(message);
-    if (parsed !== null && typeof parsed === 'object') {
-      body = parsed;
-      const error = (parsed as { error?: unknown }).error;
-      if (error !== undefined) message = String(error);
-    }
-  } catch {
-    // a plain-text body is its own message
-  }
-  if (retryAfter !== undefined && retryAfter !== null) {
-    message = `${message} (retry after ${retryAfter}s)`;
-  }
-  return new APIStatusError({
-    message: `Vartaloop returned error: ${message}`,
-    options: { statusCode: status, requestId, body },
-  });
-};
-
-const transientNetworkCodes = new Set([
-  'ETIMEDOUT',
-  'ECONNRESET',
-  'EAI_AGAIN',
-  'ENETUNREACH',
-  'ECONNREFUSED',
-  'EHOSTUNREACH',
-]);
-
-const isRecord = (v: unknown): v is Record<string, unknown> => {
-  return v !== null && typeof v === 'object';
-};
-
-const sanitizedErrorName = (error: Error): string => {
-  if (error instanceof SyntaxError) return 'SyntaxError';
-  if (error instanceof TypeError) return 'TypeError';
-  if (error instanceof RangeError) return 'RangeError';
-  if (error instanceof AggregateError) return 'AggregateError';
-  return 'Error';
-};
-
-const isAggregateErrorLike = (e: unknown): e is { errors: unknown[]; name?: string } => {
-  if (!isRecord(e)) return false;
-  return e.name === 'AggregateError' && Array.isArray(e.errors);
-};
-
-const hasErrorCode = (e: unknown, code: string): boolean => {
-  if (isRecord(e) && e.code === code) return true;
-  if (isAggregateErrorLike(e)) {
-    return e.errors.some((inner) => hasErrorCode(inner, code));
-  }
-  return false;
-};
-
-const hasAnyTransientCode = (e: unknown): boolean => {
-  if (isRecord(e) && typeof e.code === 'string') {
-    return transientNetworkCodes.has(e.code);
-  }
-  if (isAggregateErrorLike(e)) {
-    return e.errors.some((inner) => hasAnyTransientCode(inner));
-  }
-  return false;
-};
-
-const toRetryableConnectionError = (e: unknown): APIConnectionError => {
-  const err = asError(e);
-  const isTimeout =
-    hasErrorCode(e, 'ETIMEDOUT') ||
-    (typeof err.message === 'string' && err.message.includes('ETIMEDOUT'));
-  const message = isTimeout
-    ? 'Vartaloop connection timed out'
-    : `Vartaloop connection failed: ${err.message || 'unknown error'}`;
-  return isTimeout ? new APITimeoutError({ message }) : new APIConnectionError({ message });
-};
-
-const waitForWsOpen = async ({
-  ws,
-  timeoutMs,
-  abortSignal,
-}: {
-  ws: WebSocket;
-  timeoutMs: number;
-  abortSignal?: AbortSignal;
-}) => {
-  if (abortSignal?.aborted) {
-    throw new Error('aborted');
-  }
-
-  const fut = new Future<void>();
-  let timeout: NodeJS.Timeout | undefined;
-
-  const cleanup = () => {
-    if (timeout) clearTimeout(timeout);
-    ws.off('open', onOpen);
-    ws.off('unexpected-response', onUnexpectedResponse);
-    ws.off('error', onError);
-    ws.off('close', onClose);
-    abortSignal?.removeEventListener('abort', onAbort);
-  };
-
-  const onOpen = () => fut.resolve();
-  const onError = (err: Error) => fut.reject(asError(err));
-  const onUnexpectedResponse = (_request: unknown, response: { statusCode?: number }) => {
-    // The handshake request carries the Authorization header: keep the status only.
-    const statusCode = response.statusCode ?? -1;
-    fut.reject(
-      new APIStatusError({
-        message: `Vartaloop WebSocket connection rejected with status ${statusCode}`,
-        options: { statusCode },
-      }),
-    );
-  };
-  const onClose = (code: number, reason: Buffer) =>
-    fut.reject(
-      new Error(`WebSocket closed before open (code=${code}, reason=${reason.toString()})`),
-    );
-  const onAbort = () => fut.reject(new Error('aborted'));
-
-  ws.on('open', onOpen);
-  ws.on('unexpected-response', onUnexpectedResponse);
-  ws.on('error', onError);
-  ws.on('close', onClose);
-  abortSignal?.addEventListener('abort', onAbort, { once: true });
-
-  if (timeoutMs > 0) {
-    timeout = setTimeout(
-      () =>
-        fut.reject(new APITimeoutError({ message: 'Vartaloop WebSocket connection timed out' })),
-      timeoutMs,
-    );
-  }
-
-  try {
-    await fut.await;
-  } finally {
-    cleanup();
-  }
-};
-
-const safeTerminateWebSocket = (ws: WebSocket) => {
-  // `ws` can emit 'error' during teardown (especially if CONNECTING); without a listener Node
-  // treats it as unhandled and crashes the process.
-  try {
-    ws.on('error', () => {});
-  } catch {
-    // ignore
-  }
-
-  try {
-    // `terminate()` can throw if the socket was never established; `close()` is safer in CONNECTING.
-    if (ws.readyState === WebSocket.CONNECTING) {
-      ws.close();
-    } else {
-      ws.terminate();
-    }
-  } catch {
-    // ignore
-  }
-};
-
-// Graceful close used by the connection pool. A pooled socket is healthy when it is retired
-// (session age, option change, or TTS close), so a clean close frame is preferable to an abrupt
-// terminate; terminate remains the fallback for a socket caught mid-handshake.
-const safeCloseWebSocket = (ws: WebSocket) => {
-  try {
-    ws.on('error', () => {});
-  } catch {
-    // ignore
-  }
-
-  try {
-    if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) {
-      ws.close();
-    } else if (ws.readyState !== WebSocket.CLOSED && ws.readyState !== WebSocket.CLOSING) {
-      ws.terminate();
-    }
-  } catch {
-    // ignore
-  }
-};
-
-const connectWebSocket = async ({
-  url,
-  headers,
-  timeoutMs,
-  abortSignal,
-}: {
-  url: string;
-  headers: Record<string, string>;
-  timeoutMs: number;
-  abortSignal?: AbortSignal;
-}): Promise<WebSocket> => {
-  const connectOnce = async (family?: number): Promise<WebSocket> => {
-    const ws = new WebSocket(url, { handshakeTimeout: timeoutMs, family, headers });
-    try {
-      await waitForWsOpen({ ws, timeoutMs, abortSignal });
-      return ws;
-    } catch (e) {
-      safeTerminateWebSocket(ws);
-      throw e;
-    }
-  };
-
-  let connectError: unknown;
-  try {
-    return await connectOnce();
-  } catch (e) {
-    connectError = e;
-    // Mitigation for Node.js dual-stack (IPv6/IPv4) connect flakiness ("happy eyeballs"): some
-    // environments surface `AggregateError` with nested `ETIMEDOUT` during the initial WebSocket
-    // open. Retry once forcing IPv4 before letting the outer retry loop handle further attempts.
-    if (!(e instanceof APIError) && (hasAnyTransientCode(e) || isAggregateErrorLike(e))) {
-      try {
-        return await connectOnce(4);
-      } catch (retryError) {
-        connectError = retryError;
-      }
-    }
-  }
-
-  if (connectError instanceof APIError) throw connectError;
-  const error = asError(connectError);
-  const isTimeout =
-    hasErrorCode(connectError, 'ETIMEDOUT') || /timed?\s*out|timeout/i.test(error.message);
-  if (isTimeout) {
-    throw new APITimeoutError({ message: 'Vartaloop WebSocket connection timed out' });
-  }
-  // Transport errors can quote the URL (which may carry a key): keep the type only.
-  throw new APIConnectionError({ message: sanitizedErrorName(error) });
-};
-
 /**
  * The JSON of one utterance, shared by the REST and the WebSocket path.
  *
  * Only fields that differ from the server's defaults are sent, so the request log stays readable
- * and the server's own default for anything unset keeps applying. The API has no `model` field.
+ * and the server's own default for anything unset keeps applying.
  *
  * @internal
  */
@@ -1347,6 +1120,9 @@ export const _toVartaloopBody = (
   }
   if (opts.romanHindi !== undefined && opts.romanHindi !== 'auto') {
     body.roman_hindi = opts.romanHindi;
+  }
+  if (opts.sampleRate !== SAMPLE_RATE) {
+    body.sample_rate = opts.sampleRate;
   }
   if (opts.raw) {
     body.raw = true;

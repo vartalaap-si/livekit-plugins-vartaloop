@@ -18,7 +18,7 @@ async def main(text: str, path: str) -> None:
 
 
 async def speak(text: str, path: str) -> None:
-    tts = vartaloop.TTS(voice="saanvi")
+    tts = vartaloop.TTS(voice="hx6_bela")
     try:
         with wave.open(path, "wb") as w:
             w.setnchannels(1)

@@ -14,12 +14,12 @@
 
 """Expressive tags in streamed text.
 
-The expressive voices (``hx_…`` Hinglish v5, ``x_…`` English (US)) take direction inside the text:
-a mood is a pair around words (``<warm> … </warm>``), a sound or a pause is one tag at a point
-(``<laughs>``, ``<pause>``). The server treats every WebSocket message as its own utterance, so a
-mood opened in one sentence does not carry into the next and a message that holds nothing but tags
-is refused (``400 nothing to say``). :class:`TagCarry` keeps a reply that the plugin cuts into
-sentences reading the way it was written.
+The expressive voices (``hx6_…`` Hinglish v6, ``x_…`` English (US), and ``hx_…``, the earlier
+Hinglish v5) take direction inside the text: a mood is a pair around words (``<happy> … </happy>``),
+a sound or a pause is one tag at a point (``<laughs>``, ``<pause>``). The server treats every
+WebSocket message as its own utterance, so a mood opened in one sentence does not carry into the
+next and a message that holds nothing but tags is refused (``400 nothing to say``).
+:class:`TagCarry` keeps a reply that the plugin cuts into sentences reading the way it was written.
 """
 
 from __future__ import annotations
@@ -53,24 +53,16 @@ _SPACES = re.compile(r"[ \t]{2,}")
 
 
 def is_expressive(voice: str) -> bool:
-    """True for a voice that reads tags in the text.
-
-    The v5 expressive voices are marked by a prefix — ``hx_…`` (Hinglish) and ``x_…``
-    (English (US)). The v6 model marks its expressive voices with a suffix instead:
-    ``hx6_<name>_x`` (Hindi) and ``hx6_<name>_x_en`` (English), the v6-new twins
-    (``hx6_new_<name>_x``) included, on the same 82-mood / sound / pause tag syntax. A plain
-    v6 voice (``hx6_bela``) carries no tags, so it is not expressive.
-    """
-    if voice.startswith(("hx_", "x_")):
-        return True
-    return voice.startswith("hx6_") and (voice.endswith("_x") or voice.endswith("_x_en"))
+    """True for a voice that reads tags: ``hx6_…`` (Hinglish v6), ``hx_…`` (Hinglish v5) or
+    ``x_…`` (English (US))."""
+    return voice.startswith(("hx6_", "hx_", "x_"))
 
 
 def expression_mood(expression: str) -> str | None:
     """The mood tag that plays ``expression`` on an expressive voice, ``None`` for neutral.
 
     The Hinglish expressions ``excited``, ``sad`` and ``whisper`` map onto the moods of the same
-    meaning (``whisper`` is the ``whispers`` mood); any of the 82 moods is accepted as is.
+    meaning (``whisper`` is the ``whispers`` mood); any mood is accepted as is.
     """
     e = (expression or "").strip().lower()
     if e in ("", "neutral"):
@@ -80,7 +72,7 @@ def expression_mood(expression: str) -> str | None:
     if e not in MOODS:
         raise ValueError(
             f"expression {expression!r} is not a mood of the expressive voices; "
-            "use neutral, excited, sad, whisper or one of the 82 moods (warm, calm, whispers, …)"
+            "use neutral, excited, sad, whisper or a mood (friendly, soothing, whispers, …)"
         )
     return e
 

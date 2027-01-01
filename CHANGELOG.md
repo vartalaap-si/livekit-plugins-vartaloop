@@ -1,12 +1,20 @@
 # Changelog
 
-## Unreleased
+## 1.9.8 — unreleased (Node.js 1.12.2)
 
-- New `STT`: a streaming speech-to-text recognizer for a `vstt-server` (`WS /v1/stt/stream`). Streams 16 kHz PCM and emits interim and final transcripts; the server does no endpointing, so it advertises `manual_flush=True` and the agent's VAD and turn detector drive finalize. Constructor mirrors the other plugins (`language`, `interim_results`, `sample_rate`, `base_url` / `$VARTALOOP_STT_URL`, `api_key` / `$VARTALOOP_STT_API_KEY`). Exported as `vartaloop.STT`.
-- Expressive-voice detection now also covers the v6 "live" voices: `hx6_<name>_x` (Hindi) and `hx6_<name>_x_en` (English) take the same mood, pause and sound tags as the v5 `hx_…` / `x_…` voices; a plain `hx6_<name>` voice is non-expressive and has tags stripped.
-- Expressive voices: `hx_…` (Hinglish v5 Expressive) and `x_…` (English (US) Expressive). Mood tags that span sentences are reopened in every sentence, a tag cut off on its own is never sent (the API refuses it), and a sound after the last sentence is still spoken. On these voices `expression` is sent as a mood tag (any of the 82 moods), never as `style`. Other voices have the tags removed instead of reading them aloud.
-- New option `roman_hindi` (`romanHindi` in Node): `auto` or `off`.
-- 408 and 429 responses are now retried, like 5xx; the other 4xx still fail at once (same change as in livekit/agents#8449 and livekit/agents-js#2958).
+Needs `livekit-agents` 1.9.8 or `@livekit/agents` 1.12.1, or newer.
+
+- **Speech-to-text, now in Node.js too.** `STT` talks to the public API (`https://api.vartaloop.ai`): Hindi, Hinglish and English, interim transcripts while the user speaks, a final one at every pause with word times, `expect` for the moment the agent asks for a number, `recognize()` for one recording. Audio is sent at the rate it comes in and is resampled on the server; before, a resampler on the client held finals back by up to 80 ms.
+- **Hinglish v6 voices** (`hx6_…`) are expressive like `x_…`: moods, sounds and pauses as tags in the text. That holds for every `hx6_` voice, not only for the ones ending `_x` and `_x_en`.
+- **No wait after an interruption.** The next connection is opened in the moment the old one is dropped. At 40 ms round trip the next reply starts after 44 ms instead of 170 ms.
+- **16 and 8 kHz output** with `sample_rate` (`sampleRate`), resampled on the server.
+- Node.js: a Hindi reply is spoken sentence by sentence. The danda (`।`) did not end a sentence there, so the whole reply waited for the LLM to finish.
+- Node.js: the package builds on its own (`cd js && npm install && npm run build`).
+- A sentence of punctuation alone (`...`) no longer fails the reply.
+- `roman_hindi` (`romanHindi`): `auto` or `off`.
+- 408 and 429 are retried like 5xx; the other 4xx still fail at once.
+
+Changed in `STT`: `$VARTALOOP_STT_URL` and the default `ws://localhost:8090` are gone, pass `base_url` for another server. `sample_rate` is gone, it has nothing left to do. The key is `$VARTALOOP_STT_API_KEY`, else `$VARTALOOP_API_KEY`.
 
 ## 1.8.13 — 2026-11-21
 

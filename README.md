@@ -1,140 +1,149 @@
-# livekit-plugins-vartaloop
+# Vartaloop plugins for LiveKit Agents
 
-[Vartaloop](https://vartaloop.ai) text-to-speech for [LiveKit Agents](https://docs.livekit.io/agents/): Hinglish and
-Indian-language voices (model `narad`), streamed from the first 80 ms frame. This repository is the development home of
-the plugin that ships in [livekit/agents](https://github.com/livekit/agents) as `livekit-plugins/livekit-plugins-vartaloop`.
+[Vartaloop](https://vartaloop.ai) speech-to-text and text-to-speech for [LiveKit Agents](https://docs.livekit.io/agents/),
+in Python and Node.js: Hindi, Hinglish and English.
+
+The plugins are developed here. Install them from this repository until they are part of LiveKit's own releases
+([livekit/agents#8449](https://github.com/livekit/agents/pull/8449),
+[livekit/agents-js#2958](https://github.com/livekit/agents-js/pull/2958)). The package and import names are the ones they
+will have there. One thing is only here so far: the mood and sound [tags of the expressive voices](#expressive-voices).
+
+## Install
+
+Python 3.10 and livekit-agents 1.9.8, or newer:
 
 ```bash
-pip install livekit-plugins-vartaloop
-export VARTALOOP_API_KEY=vt_live_…        # from https://tts.vartaloop.ai
+pip install "livekit-plugins-vartaloop @ git+https://github.com/vartalaap-si/livekit-plugins-vartaloop@v1.9.8"
 ```
+
+Node.js 22 and @livekit/agents 1.12.1, or newer:
+
+```bash
+npm install https://github.com/vartalaap-si/livekit-plugins-vartaloop/releases/download/v1.9.8/livekit-agents-plugin-vartaloop-1.12.2.tgz
+```
+
+Speech-to-text is in alpha and has keys of its own, opened one organisation at a time
+([ask for access](https://vartaloop.ai/#contact)). The key for text-to-speech comes from https://tts.vartaloop.ai.
+
+```bash
+export VARTALOOP_API_KEY=…          # text-to-speech
+export VARTALOOP_STT_API_KEY=…      # speech-to-text
+```
+
+## Use
 
 ```python
 from livekit.agents import AgentSession
 from livekit.plugins import vartaloop
 
-tts = vartaloop.TTS(voice="saanvi", expression="neutral", digits="auto")
-tts.prewarm()                               # open the WebSocket before the first turn
-session = AgentSession(stt=..., llm=..., tts=tts)
+session = AgentSession(
+    stt=vartaloop.STT(language="hi"),
+    llm=...,
+    tts=vartaloop.TTS(voice="hx6_bela"),
+)
 ```
 
-## How it streams
+```typescript
+import { AgentSession } from '@livekit/agents';
+import * as vartaloop from '@livekit/agents-plugin-vartaloop';
 
-| path | transport | what happens |
+const session = new AgentSession({
+  stt: new vartaloop.STT({ language: 'hi' }),
+  llm,
+  tts: new vartaloop.TTS({ voice: 'hx6_bela' }),
+});
+```
+
+`examples/agent.py` is a complete agent (`python examples/agent.py console` talks to it through your microphone) and
+`examples/say.py` writes one sentence to a WAV file.
+
+Node.js has the same options in camelCase (`endpointing_ms` is `endpointingMs`), see [js/README.md](js/README.md).
+
+## Speech-to-text
+
+One WebSocket per conversation. Interim transcripts come back while the user speaks, and a final one at every pause, with
+word times and confidence. `stt.recognize(...)` sends one recording of up to 2 minutes instead.
+
+| option | default | |
 |---|---|---|
-| `tts.stream()` (what `AgentSession` uses) | one pooled `WS /v1/tts/stream` per agent, reopened every 5 min | text is cut into sentences as the LLM produces it; every sentence is sent at once as its own utterance; the server serves them in order and streams the PCM of each back, so sentence N+1 is synthesised while N plays |
-| `tts.synthesize(text)` | `POST /v1/tts`, chunked | the body is forwarded chunk by chunk as it arrives |
+| `language` | `hi` | `hi` for Hindi and Hinglish, English words included; `en` for English; `auto` for callers who may speak either |
+| `script` | `native` | `native` writes Hindi in Devanagari and English in Latin letters; `roman` and `deva` write everything in one of them |
+| `endpointing_ms` | `160` | the pause after which the final transcript is sent. At 160 ms it is there before the session's turn detection decides to answer. With `turn_detection="stt"` the same pause ends the turn: use a longer one, 500 or more. `0` leaves the end of an utterance to the session |
+| `expect` | `free` | `digits`, `amount`, `date` or `time` when that is what the agent has asked for; it decides how numbers are written |
+| `verbatim` | `False` | keep numbers as words |
+| `interim_results` | `True` | emit interim transcripts |
+| `api_key` | `$VARTALOOP_STT_API_KEY`, else `$VARTALOOP_API_KEY` | never logged |
+| `base_url` | `https://api.vartaloop.ai` | |
 
-Nothing buffers a whole utterance. The first frame of every utterance (80 ms, 3 840 bytes) goes to the emitter the moment
-it lands; the emitter starts with a 20 ms frame. Output is 16-bit PCM, mono, 24 kHz.
+`stt.update_options(expect="digits")` applies at once, for the moment the agent asks for a phone number. A change of
+`language`, `script`, `endpointing_ms` or `verbatim` opens a new connection, which takes over the utterance in progress.
 
-## Options
+Audio is sent frame by frame at the rate it comes in and is resampled on the server, so nothing waits in a resampler or a
+buffer. If the connection breaks, the stream reconnects and sends again what no final transcript has covered, so no words
+are lost. For a service that stays away, put the plugin in LiveKit's `stt.FallbackAdapter` with a second one behind it.
 
-Constructor arguments; every one of them is also a keyword of `tts.update_options(...)` and applies from the next
-sentence without reconnecting.
+## Text-to-speech
 
-| option | default | API field | notes |
-|---|---|---|---|
-| `voice` | `saanvi` | `voice` | any id from `GET /v1/voices` (`await tts.list_voices()`); the voice decides the language and the model. `hx_…` and `x_…` are the expressive voices (below) |
-| `model` | `narad` | — | the model family; reported as `tts.model`, the server picks the model from the voice |
-| `expression` | `neutral` | `style` | `neutral` sends nothing; `excited`, `sad`, `whisper` on the voices that carry them; on an expressive voice a mood tag (any of the 82 moods) |
-| `digits` | `auto` | `digits` | `hi`, `mixed`, `en`, `auto` (Hinglish voices) |
-| `speed` | voice's pace | `speed` | 0.5–2.0, pitch preserved |
-| `temperature` | server 0.3 | `temperature` | 0–2 |
-| `seed` | random | `seed` | reproducible audio |
-| `postfx` | server on | `postfx` | the loudness / high-pass / limiter chain |
-| `profile` | `default` | `profile` | `telephony` for 8 kHz mu-law delivery |
-| `roman_hindi` | server `auto` | `roman_hindi` | `off` reads Latin words as written instead of as Roman Hindi |
-| `raw` | `False` | `raw` | skip the normaliser |
-| `api_key` | `$VARTALOOP_API_KEY` | `Authorization: Bearer` | never logged; handshake errors are redacted |
-| `base_url` | `https://api.vartaloop.ai` | | |
-| `tokenizer` | `tokenize.basic.SentenceTokenizer()` | | ends sentences on `.?!` and the Devanagari danda |
+`stream()`, which `AgentSession` uses, cuts the reply into sentences as the LLM writes it and sends each one at once over
+one pooled WebSocket; the server speaks them in order, so the next sentence is made while the current one plays.
+`synthesize(text)` is one `POST /v1/tts`. Every 80 ms piece of audio is passed on the moment it lands.
 
-Errors: a `503` (every worker busy; the server adds `Retry-After`) and `5xx` are retryable and the framework retries per
-its `APIConnectOptions`; `400` (bad text, voice, expression), `401`/`403` (key), `402` (credits) and `413` are not.
+Every option is also a keyword of `tts.update_options(...)` and applies from the next sentence, without reconnecting
+(`sample_rate` is fixed for the life of the TTS).
+
+| option | default | |
+|---|---|---|
+| `voice` | `saanvi` | any id from `await tts.list_voices()`. The voice decides the language: Hinglish text to a Hinglish voice, English text to an English one. `hx6_…` and `x_…` are [expressive](#expressive-voices) |
+| `expression` | `neutral` | `excited`, `sad` or `whisper` on the voices that carry them; on an expressive voice any mood |
+| `digits` | `auto` | how a Hinglish voice reads digits: `hi`, `en`, `mixed` (codes in English, amounts in Hindi) or `auto` |
+| `speed` | the voice's pace | 0.5 to 2.0, the pitch stays |
+| `sample_rate` | `24000` | `16000` or `8000` are resampled on the server |
+| `profile` | `default` | `telephony` shapes the sound for 8 kHz phone lines |
+| `roman_hindi` | `auto` | `off` reads Latin words as written instead of as Hindi typed in Latin letters |
+| `temperature`, `seed` | 0.3, random | sampling noise, and a fixed seed for the same audio every time |
+| `postfx` | on | loudness, high-pass and limiter |
+| `raw` | `False` | skip the text normaliser |
+| `api_key` | `$VARTALOOP_API_KEY` | never logged |
+| `base_url` | `https://api.vartaloop.ai` | |
+| `tokenizer` | LiveKit's basic one | ends a sentence on `. ? !` and the danda `।` |
+| `model` | `narad` | a name for metrics; the voice picks the model on the server |
+
+When the user interrupts, the plugin drops its connection, which stops the server at once, and opens the next one in the
+same moment, so the next reply does not wait for it.
+
+A `503` (every worker busy), `408`, `429` and `5xx` are retried by LiveKit. `400` (text, voice or option), `401`/`403` (key),
+`402` (credits) and `413` are not.
 
 ## Expressive voices
 
-`hx_…` (Hinglish v5 Expressive, e.g. `hx_bela`) and `x_…` (English (US) Expressive, e.g. `x_becca`) take moods, sounds and pauses
-as tags in the text: `<warm> … </warm>`, `<laughs>`, `<pause>`. Have the LLM write them. The plugin reopens a mood in every sentence
-until its closing tag, never sends a tag on its own (the API refuses a message of only tags), and still speaks a sound after the
-last sentence. On other voices the tags are removed. Through `stream()` first audio matches a direct WebSocket call (p50 ~70 ms
-on `hx_bela`, ~62 ms on `x_becca` from India).
+`hx6_…` (Hinglish v6, for example `hx6_bela` and `hx6_sahil`) and `x_…` (English (US), `x_becca` and `x_stanley`) take
+direction in the text. Have the LLM write it:
 
-## Speech to text
-
-The plugin also exports `vartaloop.STT`, a streaming recognizer that talks to a `vstt-server` (`WS /v1/stt/stream`):
-
-```python
-from livekit.plugins import vartaloop
-
-# base_url defaults to $VARTALOOP_STT_URL or ws://localhost:8090; api_key to $VARTALOOP_STT_API_KEY
-stt = vartaloop.STT(language="hi", interim_results=True)
-session = AgentSession(stt=stt, llm=..., tts=...)
+```
+<cheerful> Booking हो गई है! </cheerful> <chuckles> अब बस आना बाकी है।
 ```
 
-It streams 16 kHz PCM and emits interim transcripts, and finals with word times and confidence. `language="hi"` transcribes
-Hindi and Hinglish. `stt.recognize(...)` sends a whole recording to `POST /v1/stt`.
+A mood is a pair around words, a sound (`<laughs>`, `<sighs>`) or a pause (`<pause>`) is one tag. The guides list what each model
+does well: [Hinglish v6](https://docs.vartaloop.ai/guides/expressive-hinglish-v6/) and
+[English](https://docs.vartaloop.ai/guides/expressive-english/).
 
-The server ends an utterance itself after `endpointing_ms` of silence (160 by default) and has the final ready at that moment,
-so the session's LLM can start on the complete sentence while the VAD and the turn detector are still deciding. The
-framework's flush at the end of a turn still works (`manual_flush=True`) and brings whatever no final has carried yet. With
-`endpointing_ms=0` only that flush ends an utterance; that is also how the plugin talks to servers older than this option.
+Each sentence is its own message to the server, so the plugin reopens a mood in every sentence until its closing tag, keeps
+back a tag that the sentence cutter has left on its own and still speaks a sound after the last sentence. On the other voices
+it removes the tags. `hx_…` is the earlier Hinglish v5; every `hx_<name>` is `hx6_<name>` in v6.
 
-If the connection breaks, the stream reconnects and sends again the audio no final has covered, so no words are lost. For a
-server that stays away, put the recognizer in the framework's `stt.FallbackAdapter` with a second one behind it.
+The tags stay in the transcript that LiveKit sends to your frontend. To leave them out there, override the agent's
+`transcription_node` (`transcriptionNode` in Node.js), as `examples/agent.py` does.
 
-The `examples/livekit-voice-agent/` demo switches between this and Deepgram from the web page.
+## Latency
 
-## Examples
-
-- `examples/agent.py` — a room agent speaking Hinglish (`python examples/agent.py console`).
-- `examples/say.py` — one sentence to a WAV file.
-
-## Benchmark
-
-`bench/bench.py` compares the plugin with raw REST and raw WebSocket calls to the same API from the same machine,
-interleaved per iteration so network drift hits every path alike. From a Mac on a home connection to `api.vartaloop.ai`
-(Mumbai), 2026-11-08, 8 iterations, warm prefill cache. TTFA is the time from the request to the first audio bytes
-reaching the caller; E2E to the last byte.
-
-| path | text | TTFA p50 ms | TTFA p95 ms | E2E p50 ms | audio s | plugin − raw TTFA p50 ms |
-|---|---|---|---|---|---|---|
-| rest/raw | 1s | 42.2 | 44.4 | 327 | 2.92 |  |
-| rest/plugin | 1s | 44.4 | 50.8 | 350 | 3.17 | +2.1 |
-| rest/raw | 3s | 46.1 | 47.9 | 1477 | 14.72 |  |
-| rest/plugin | 3s | 46.9 | 50.3 | 1506 | 15.05 | +1.5 |
-| ws/raw | 1s | 40.8 | 52.7 | 326 | 2.96 |  |
-| ws/plugin | 1s | 44.3 | 54.4 | 328 | 2.96 | +3.2 |
-| ws/raw | 3s | 40.5 | 46.9 | 1462 | 15.00 |  |
-| ws/plugin | 3s | 45.5 | 56.9 | 1524 | 15.04 | +4.9 |
-
-The plugin adds 1.5 to 5 ms of time-to-first-audio over the raw call on the same transport; the server's own first audio
-arrives after 40 to 45 ms including the network. Nothing in the plugin buffers: the server's first 80 ms frame goes to
-the emitter as it lands, and the emitter's first frame is 20 ms.
-
-Sustained throughput, N streams in one process each speaking the 3-sentence text back to back for 20 s, pool warmed
-(a plugin in production has its connections open before a burst):
-
-| path | streams | utterances | audio s / wall s | RTF per stream | TTFA p50 ms | TTFA p95 ms |
-|---|---|---|---|---|---|---|
-| ws/raw | 8 | 34 | 23.0 | 0.337 | 66 | 74 |
-| ws/plugin | 8 | 32 | 23.6 | 0.337 | 72 | 81 |
-| ws/raw | 16 | 48 | 28.0 | 0.567 | 82 | 103 |
-| ws/plugin | 16 | 48 | 28.4 | 0.560 | 93 | 116 |
-
-Audio produced per wall second is the same through the plugin as raw; under load the plugin's TTFA sits 6 to 11 ms above
-raw at p50 and 7 to 13 ms at p95, the cost of running 16 sentence tokenizers and emitters on one event loop. A first
-run without the warm round showed p95 of 0.5 to 1.2 s on the plugin path: that was the connection pool opening N sockets
-one at a time under its lock when all streams start cold, not buffering, and is why `prewarm()` exists.
-
-Raw numbers: `bench/RESULTS.md`, `bench/RESULTS-throughput.md`, `bench/results*.json`.
+See [bench/README.md](bench/README.md) for how this is measured and for all the numbers.
 
 ## Development
 
-The upstream layout is mirrored here (`livekit/plugins/vartaloop`, `tests/`). Lint and type-check as upstream does:
-
 ```bash
-ruff format . && ruff check . && mypy livekit
-pytest tests --plugin vartaloop     # inside the livekit/agents workspace
+pip install -e . pytest pytest-asyncio numpy ruff && pytest tests && ruff check && ruff format --check      # Python
+cd js && npm install && npm test && npm run typecheck                                                       # Node.js
 ```
+
+The layout is the one of LiveKit's repositories: `livekit/plugins/vartaloop` and `tests/` go to `livekit-plugins/livekit-plugins-vartaloop`
+in livekit/agents, `js/` to `plugins/vartaloop` in livekit/agents-js.

@@ -5,12 +5,12 @@
 /**
  * Expressive tags in streamed text.
  *
- * The expressive voices (`hx_…` Hinglish v5, `x_…` English (US)) take direction inside the text:
- * a mood is a pair around words (`<warm> … </warm>`), a sound or a pause is one tag at a point
- * (`<laughs>`, `<pause>`). The server treats every WebSocket message as its own utterance, so a
- * mood opened in one sentence does not carry into the next and a message that holds nothing but a
- * mood tag is refused (`400 nothing to say`). {@link TagCarry} keeps a reply that the plugin cuts
- * into sentences reading the way it was written.
+ * The expressive voices (`hx6_…` Hinglish v6, `x_…` English (US), and `hx_…`, the earlier Hinglish
+ * v5) take direction inside the text: a mood is a pair around words (`<happy> … </happy>`), a sound
+ * or a pause is one tag at a point (`<laughs>`, `<pause>`). The server treats every WebSocket
+ * message as its own utterance, so a mood opened in one sentence does not carry into the next and a
+ * message that holds nothing but a mood tag is refused (`400 nothing to say`). {@link TagCarry}
+ * keeps a reply that the plugin cuts into sentences reading the way it was written.
  *
  * @internal
  */
@@ -48,13 +48,15 @@ const isTag = (name: string) =>
 
 const TAG = /<(\/?)([A-Za-z]+)>/g;
 
-/** True for a voice that reads tags: `hx_…` (Hinglish v5) or `x_…` (English (US)). */
-export const isExpressive = (voice: string): boolean =>
-  voice.startsWith('hx_') || voice.startsWith('x_');
+/**
+ * True for a voice that reads tags: `hx6_…` (Hinglish v6), `hx_…` (Hinglish v5) or `x_…`
+ * (English (US)).
+ */
+export const isExpressive = (voice: string): boolean => /^(hx6_|hx_|x_)/.test(voice);
 
 /**
  * The mood tag that plays `expression` on an expressive voice, `undefined` for neutral. `whisper`
- * is the `whispers` mood; any of the 82 moods is accepted as is. Anything else throws.
+ * is the `whispers` mood; any mood is accepted as is. Anything else throws.
  */
 export const expressionMood = (expression: string | undefined): string | undefined => {
   let e = (expression ?? '').trim().toLowerCase();
@@ -63,7 +65,7 @@ export const expressionMood = (expression: string | undefined): string | undefin
   if (!MOODS.has(e)) {
     throw new Error(
       `expression '${expression}' is not a mood of the expressive voices; use neutral, excited, ` +
-        'sad, whisper or one of the 82 moods (warm, calm, whispers, …)',
+        'sad, whisper or a mood (friendly, soothing, whispers, …)',
     );
   }
   return e;

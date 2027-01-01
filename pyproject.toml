@@ -5,12 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "livekit-plugins-vartaloop"
 dynamic = ["version"]
-description = "LiveKit Agents Plugin for Vartaloop (Hinglish and Indian-language TTS)"
+description = "LiveKit Agents Plugin for Vartaloop (Hindi, Hinglish and English STT and TTS)"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10.0"
 authors = [{ name = "Vartaloop" }]
-keywords = ["voice", "ai", "realtime", "audio", "livekit", "vartaloop", "hinglish", "tts"]
+keywords = ["voice", "ai", "realtime", "audio", "livekit", "vartaloop", "hinglish", "stt", "tts"]
 classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",
@@ -20,12 +20,12 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3 :: Only",
 ]
-dependencies = ["livekit-agents>=1.8.13"]
+dependencies = ["livekit-agents>=1.9.8"]
 
 [project.urls]
 Documentation = "https://docs.vartaloop.ai"
 Website = "https://vartaloop.ai/"
-Source = "https://github.com/livekit/agents"
+Source = "https://github.com/vartalaap-si/livekit-plugins-vartaloop"
 
 [tool.hatch.version]
 path = "livekit/plugins/vartaloop/version.py"
@@ -35,6 +35,29 @@ packages = ["livekit"]
 
 [tool.hatch.build.targets.sdist]
 include = ["/livekit"]
+
+# the settings of livekit/agents, where this code is headed
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+extend-exclude = ["bench", "examples/livekit-voice-agent", "livekit-submission"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "C4", "UP", "RUF006", "RUF018"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+combine-as-imports = true
+known-first-party = ["livekit"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "unit: fast tests with no external providers",
+    "no_concurrent: not to be run beside another test",
+    "plugin(name): the plugin a test belongs to",
+]
 
 [tool.uv]
 exclude-newer = "7 days"
