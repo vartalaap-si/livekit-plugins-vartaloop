@@ -16,18 +16,21 @@
 
 The server speaks one WebSocket per call, ``WS /v1/stt/stream``: audio goes in as binary
 frames (16-bit PCM mono, little-endian, at the stream's sample rate) and text comes back as
-JSON — a ``partial`` after every 560 ms chunk and a ``final`` when the utterance is committed.
+JSON — a ``partial`` every time more has been understood and a ``final`` when an utterance is over.
 
-The server does **no** end-of-speech detection of its own: the client decides when a turn is
-over and asks for the ``final``. In an ``AgentSession`` that decision is made by the VAD and the
-turn detector, and the framework signals it by *flushing* the STT stream. This plugin sets
-:attr:`STTCapabilities.manual_flush`, so the framework injects a flush at end-of-turn; the flush
-becomes a ``{"type":"finalize"}`` on the wire, the server replies with the ``final``, and this
-plugin emits ``FINAL_TRANSCRIPT`` — which is exactly what the session is waiting for before it
-runs the LLM. One socket serves the whole conversation: ``finalize`` resets the turn and leaves
-it open for the next one.
+The server listens for the end of speech itself: after ``endpointing_ms`` of silence the ``final``
+is there, computed while the pause was still going on. An ``AgentSession`` can therefore start the
+LLM on the complete sentence while its own VAD and turn detector are still making up their minds —
+the same arrangement as with Deepgram. The framework's *flush* at the end of a turn is still
+honoured (:attr:`STTCapabilities.manual_flush`): it becomes a ``{"type":"finalize"}``, which brings
+whatever no ``final`` has carried yet, usually nothing. With ``endpointing_ms=0`` that flush is the
+only thing that ends an utterance, as it was with older servers.
 
-The constructor mirrors ``deepgram.STT`` so the two are drop-in alternatives in ``agent.py``.
+One socket serves the whole conversation. If it breaks, the stream reconnects and sends again the
+audio no ``final`` has covered, so a restart of the server in mid-sentence costs no words.
+
+``recognize()`` sends a whole recording to ``POST /v1/stt``. The constructor mirrors
+``deepgram.STT`` so the two are drop-in alternatives in ``agent.py``.
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ import asyncio
 import dataclasses
 import json
 import os
+import time
 import weakref
 from dataclasses import dataclass
 from urllib.parse import urlencode
@@ -48,11 +52,14 @@ from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
     APIStatusError,
+    APITimeoutError,
+    LanguageCode,
     stt,
     utils,
 )
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 from livekit.agents.utils import AudioBuffer, is_given
+from livekit.agents.voice.io import TimedString
 
 from .log import logger
 from .version import __version__
@@ -68,6 +75,7 @@ DEFAULT_BASE_URL = os.environ.get("VARTALOOP_STT_URL", "ws://localhost:8090")
 API_KEY_ENV = "VARTALOOP_STT_API_KEY"
 
 STREAM_PATH = "/v1/stt/stream"
+RECOGNIZE_PATH = "/v1/stt"
 NUM_CHANNELS = 1
 USER_AGENT = f"livekit-plugins-vartaloop/{__version__}"
 
@@ -81,6 +89,13 @@ SUPPORTED_SAMPLE_RATES = (8000, 16000, 24000)
 VSTTScripts = ("native", "roman", "deva")
 VSTTExpect = ("free", "digits", "amount", "date", "time")
 
+#: Audio goes out in pieces this long. The server acts on every 32 ms, so longer pieces only add delay.
+FRAME_MS = 20
+#: The most audio kept to be sent again after a broken connection.
+REPLAY_MAX_S = 30
+#: How often a stream reports the audio it has sent (``RECOGNITION_USAGE``).
+USAGE_EVERY_S = 5.0
+
 
 @dataclass
 class _STTOptions:
@@ -92,6 +107,25 @@ class _STTOptions:
     verbatim: bool
     base_url: str
     api_key: str | None
+    endpointing_ms: int = 0
+
+    def headers(self) -> dict[str, str]:
+        h = {"User-Agent": USER_AGENT}
+        if self.api_key:
+            h["x-api-key"] = self.api_key
+        return h
+
+    def recognize_url(self, language: str) -> str:
+        """The ``http(s)://…/v1/stt?…`` URL for one whole recording."""
+        base = self.base_url.removesuffix(STREAM_PATH)
+        if base.startswith("ws"):
+            base = "http" + base[len("ws") :]
+        params = {"language": language, "script": self.script}
+        if self.expect:
+            params["expect"] = self.expect
+        if self.verbatim:
+            params["verbatim"] = "true"
+        return f"{base.rstrip('/')}{RECOGNIZE_PATH}?{urlencode(params)}"
 
     def ws_url(self) -> str:
         """The full ``ws(s)://…/v1/stt/stream?…`` URL for one connection.
@@ -112,6 +146,8 @@ class _STTOptions:
             "script": self.script,
             "format": f"audio/l16;rate={self.sample_rate}",
         }
+        if self.endpointing_ms:
+            params["endpointing"] = str(self.endpointing_ms)
         if self.expect:
             params["expect"] = self.expect
         if self.verbatim:
@@ -127,6 +163,7 @@ class STT(stt.STT):
         language: str = "hi",
         script: str = "native",
         interim_results: bool = True,
+        endpointing_ms: int = 160,
         sample_rate: int = 16000,
         expect: NotGivenOr[str] = NOT_GIVEN,
         verbatim: bool = False,
@@ -144,6 +181,9 @@ class STT(stt.STT):
             interim_results: Emit ``INTERIM_TRANSCRIPT`` as the server returns ``partial`` results,
                 so the transcript panel and preemptive generation see the words as they are spoken.
                 Defaults to True.
+            endpointing_ms: Silence after which the server ends an utterance and sends its
+                ``final``. Defaults to 160. Shorter means a ``final`` at every breath; longer keeps
+                sentences together and answers later. 0 leaves it to the framework's flush.
             sample_rate: Rate the audio is sent to the server at: 8000, 16000 (default) or 24000.
                 Room audio is resampled to this rate before it is sent.
             expect: Bias the next number's written form: ``free`` (default), ``digits``, ``amount``,
@@ -161,9 +201,9 @@ class STT(stt.STT):
             capabilities=stt.STTCapabilities(
                 streaming=True,
                 interim_results=interim_results,
-                # The server has no endpointing of its own, so the framework (VAD + turn detector)
-                # must drive the finalize. manual_flush makes it inject a flush at end-of-turn,
-                # which this plugin turns into {"type":"finalize"}. Without it the turn never ends.
+                aligned_transcript="word",
+                # At the end of a turn the framework may ask for what is still open. The server
+                # normally ended the utterance long before, and answers that nothing is.
                 manual_flush=True,
             )
         )
@@ -173,6 +213,8 @@ class STT(stt.STT):
             )
         if script not in VSTTScripts:
             raise ValueError(f"script must be one of {VSTTScripts}, got {script!r}")
+        if endpointing_ms < 0:
+            raise ValueError(f"endpointing_ms must be 0 (off) or more, got {endpointing_ms}")
         expect_val = expect if is_given(expect) else None
         if expect_val is not None and expect_val not in VSTTExpect:
             raise ValueError(f"expect must be one of {VSTTExpect}, got {expect_val!r}")
@@ -186,6 +228,7 @@ class STT(stt.STT):
             verbatim=verbatim,
             base_url=(base_url if is_given(base_url) else DEFAULT_BASE_URL).rstrip("/"),
             api_key=(api_key if is_given(api_key) else os.environ.get(API_KEY_ENV)) or None,
+            endpointing_ms=endpointing_ms,
         )
         self._session = http_session
         self._streams = weakref.WeakSet[SpeechStream]()
@@ -210,10 +253,30 @@ class STT(stt.STT):
         language: NotGivenOr[str] = NOT_GIVEN,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> stt.SpeechEvent:
-        # The server is built for streaming; it has no separate batch endpoint worth special
-        # casing here, so one-shot recognition runs a short-lived stream to completion.
-        raise NotImplementedError(
-            "vartaloop.STT is streaming-only; use it in an AgentSession or call .stream()"
+        lang = language if is_given(language) else self._opts.language
+        wav = rtc.combine_audio_frames(buffer).to_wav_bytes()
+        try:
+            async with self._ensure_session().post(
+                self._opts.recognize_url(lang),
+                data=wav,
+                headers={**self._opts.headers(), "Content-Type": "audio/wav"},
+                timeout=aiohttp.ClientTimeout(total=30, sock_connect=conn_options.timeout),
+            ) as res:
+                body = await res.json(content_type=None)
+                if res.status != 200:
+                    raise APIStatusError(
+                        message=str((body or {}).get("error", res.reason)),
+                        status_code=res.status,
+                        request_id=None,
+                        body=body,
+                    )
+        except asyncio.TimeoutError:
+            raise APITimeoutError() from None
+        except (aiohttp.ClientError, ValueError) as e:
+            raise APIConnectionError(f"vartaloop STT: {type(e).__name__}") from e
+        return stt.SpeechEvent(
+            type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+            alternatives=[_speech_data(lang, body, 0.0)],
         )
 
     def stream(
@@ -259,6 +322,29 @@ class STT(stt.STT):
             )
 
 
+def _speech_data(language: str, data: dict, offset: float) -> stt.SpeechData:
+    """A ``partial`` or ``final`` of the server; ``offset`` turns its clock into the session's."""
+    words = data.get("words") or []
+    return stt.SpeechData(
+        language=LanguageCode(language),
+        text=data.get("text") or "",
+        start_time=(words[0]["start_ms"] / 1000 + offset) if words else 0.0,
+        end_time=(words[-1]["end_ms"] / 1000 + offset) if words else 0.0,
+        confidence=data.get("confidence") or 0.0,
+        words=[
+            TimedString(
+                text=w["word"],
+                start_time=w["start_ms"] / 1000 + offset,
+                end_time=w["end_ms"] / 1000 + offset,
+                confidence=w.get("confidence", NOT_GIVEN),
+                start_time_offset=offset,
+            )
+            for w in words
+        ]
+        or None,
+    )
+
+
 class SpeechStream(stt.SpeechStream):
     _FINALIZE_MSG: str = json.dumps({"type": "finalize"})
     _END_MSG: str = json.dumps({"type": "end"})
@@ -277,6 +363,19 @@ class SpeechStream(stt.SpeechStream):
         self._speaking = False
         self._reconnect_event = asyncio.Event()
         self._request_id = ""
+        self._pieces = utils.audio.AudioByteStream(
+            sample_rate=opts.sample_rate,
+            num_channels=NUM_CHANNELS,
+            samples_per_channel=opts.sample_rate * FRAME_MS // 1000,
+        )
+        # Audio no final has covered yet, to be sent again if the connection breaks.
+        self._bytes_per_ms = opts.sample_rate * 2 // 1000
+        self._open_audio = bytearray()
+        self._open_from_ms = 0.0  # where it starts, on the connection's clock (0 = its first sample)
+        self._connected_at_ms = 0.0  # the connection's first sample, on the framework's clock
+        self._flushing = False  # a finalize the server has not answered yet
+        self._unreported_s = 0.0
+        self._reported_at = time.monotonic()
 
     def update_options(
         self,
@@ -298,36 +397,40 @@ class SpeechStream(stt.SpeechStream):
 
     async def _run(self) -> None:
         closing_ws = False
+        # The framework's clock for this run starts at the next frame it hands over (see
+        # RecognizeStream.start_time_offset); audio sent again was spoken before that.
+        self._open_from_ms = 0.0
+        self._connected_at_ms = -len(self._open_audio) / self._bytes_per_ms
 
         @utils.log_exceptions(logger=logger)
         async def send_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             nonlocal closing_ws
-            # 50 ms frames keep latency low; the server buffers them into its own 560 ms chunks.
-            samples_50ms = self._opts.sample_rate // 20
-            audio_bstream = utils.audio.AudioByteStream(
-                sample_rate=self._opts.sample_rate,
-                num_channels=NUM_CHANNELS,
-                samples_per_channel=samples_50ms,
-            )
-            has_ended = False
             try:
+                # what the previous connection left open
+                if self._open_audio:
+                    await ws.send_bytes(bytes(self._open_audio))
+                if self._flushing:
+                    await ws.send_str(self._FINALIZE_MSG)
                 async for data in self._input_ch:
-                    frames: list[rtc.AudioFrame] = []
+                    # Everything taken from the channel is remembered before the first await, so a
+                    # connection that breaks here loses nothing.
+                    flush = not isinstance(data, rtc.AudioFrame)
                     if isinstance(data, rtc.AudioFrame):
-                        frames.extend(audio_bstream.write(data.data.tobytes()))
-                    elif isinstance(data, self._FlushSentinel):
-                        # end of a turn (VAD + turn detector): send what is buffered, then finalize.
-                        frames.extend(audio_bstream.flush())
-                        has_ended = True
-
-                    for frame in frames:
-                        await ws.send_bytes(frame.data.tobytes())
-
-                    if has_ended:
+                        frames = self._pieces.write(data.data.tobytes())
+                    else:
+                        frames = self._pieces.flush()
+                    pcm = b"".join(f.data.tobytes() for f in frames)
+                    self._keep(pcm)
+                    self._flushing = self._flushing or flush
+                    if pcm:
+                        await ws.send_bytes(pcm)
+                        self._unreported_s += len(pcm) / self._bytes_per_ms / 1000
+                    if flush:
                         await ws.send_str(self._FINALIZE_MSG)
-                        has_ended = False
+                    if time.monotonic() - self._reported_at >= USAGE_EVERY_S:
+                        self._report_usage()
 
-                # input_ch closed (end_input): tell the server we are done so it closes cleanly.
+                # input_ch closed (end_input): the server sends the last final and closes.
                 closing_ws = True
                 await ws.send_str(self._END_MSG)
             except (aiohttp.ClientError, ConnectionError) as e:
@@ -370,6 +473,9 @@ class SpeechStream(stt.SpeechStream):
         while True:
             try:
                 ws = await self._connect_ws()
+                # after a change of options: the new connection starts with the audio still open
+                self._connected_at_ms += self._open_from_ms
+                self._open_from_ms = 0.0
                 tasks = [
                     asyncio.create_task(send_task(ws)),
                     asyncio.create_task(recv_task(ws)),
@@ -394,16 +500,39 @@ class SpeechStream(stt.SpeechStream):
                     tasks_group.cancel()
                     tasks_group.exception()  # retrieve the gather exception, if any
             finally:
+                self._report_usage()
                 if ws is not None:
                     await ws.close()
 
+    def _keep(self, pcm: bytes) -> None:
+        """Remember audio until a final covers it (at most REPLAY_MAX_S of it)."""
+        self._open_audio += pcm
+        over = len(self._open_audio) - REPLAY_MAX_S * 1000 * self._bytes_per_ms
+        if over > 0:
+            self._forget(over)
+
+    def _forget(self, n: int) -> None:
+        n = min(len(self._open_audio), n - n % 2)
+        del self._open_audio[:n]
+        self._open_from_ms += n / self._bytes_per_ms
+
+    def _report_usage(self) -> None:
+        self._reported_at = time.monotonic()
+        if self._unreported_s <= 0:
+            return
+        self._event_ch.send_nowait(
+            stt.SpeechEvent(
+                type=stt.SpeechEventType.RECOGNITION_USAGE,
+                request_id=self._request_id,
+                recognition_usage=stt.RecognitionUsage(audio_duration=self._unreported_s),
+            )
+        )
+        self._unreported_s = 0.0
+
     async def _connect_ws(self) -> aiohttp.ClientWebSocketResponse:
-        headers = {"User-Agent": USER_AGENT}
-        if self._opts.api_key:
-            headers["x-api-key"] = self._opts.api_key
         try:
             ws = await asyncio.wait_for(
-                self._session.ws_connect(self._opts.ws_url(), headers=headers),
+                self._session.ws_connect(self._opts.ws_url(), headers=self._opts.headers()),
                 self._conn_options.timeout,
             )
         except asyncio.TimeoutError:
@@ -418,49 +547,52 @@ class SpeechStream(stt.SpeechStream):
             ) from None
         return ws
 
+    def _start_speaking(self) -> None:
+        if not self._speaking:
+            self._speaking = True
+            self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH))
+
     def _process_stream_event(self, data: dict) -> None:
         msg_type = data.get("type")
+        offset = self.start_time_offset + self._connected_at_ms / 1000
         if msg_type == "ready":
-            # {"type":"ready","sample_rate":16000,"chunk_ms":560,"kernel":…} — informational.
+            # {"type":"ready","sample_rate":16000,"endpointing":160,"kernel":…} — informational.
             self._mark_provider_progress()
-            return
-        if msg_type == "partial":
-            text = data.get("text") or ""
-            if not text:
+        elif msg_type == "speech_started":
+            self._mark_provider_progress()
+            self._start_speaking()
+        elif msg_type == "partial":
+            if not data.get("text"):
                 return
             self._mark_provider_progress()
-            if not self._speaking:
-                self._speaking = True
-                self._event_ch.send_nowait(
-                    stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH)
-                )
+            self._start_speaking()
             self._event_ch.send_nowait(
                 stt.SpeechEvent(
                     type=stt.SpeechEventType.INTERIM_TRANSCRIPT,
                     request_id=self._request_id,
-                    alternatives=[
-                        stt.SpeechData(language=self._opts.language, text=text)
-                    ],
+                    alternatives=[_speech_data(self._opts.language, data, offset)],
                 )
             )
         elif msg_type == "final":
-            text = data.get("text") or ""
             self._mark_provider_progress()
+            if data.get("end_ms") is not None:
+                covered = (data["end_ms"] - self._open_from_ms) * self._bytes_per_ms
+                if covered > 0:
+                    self._forget(int(covered))
+            else:  # an older server says nothing about where its text ends
+                self._forget(len(self._open_audio))
+            if data.get("from_finalize", True):
+                self._flushing = False
             self._event_ch.send_nowait(
                 stt.SpeechEvent(
                     type=stt.SpeechEventType.FINAL_TRANSCRIPT,
                     request_id=self._request_id,
-                    alternatives=[
-                        stt.SpeechData(language=self._opts.language, text=text)
-                    ],
+                    alternatives=[_speech_data(self._opts.language, data, offset)],
                 )
             )
-            # The server commits a turn only when we ask (finalize); END_OF_SPEECH pairs with it.
             if self._speaking:
                 self._speaking = False
-                self._event_ch.send_nowait(
-                    stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH)
-                )
+                self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH))
         elif msg_type == "error":
             status = data.get("status", -1)
             message = data.get("error", "vartaloop STT error")

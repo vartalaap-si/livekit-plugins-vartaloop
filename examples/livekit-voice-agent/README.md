@@ -90,6 +90,8 @@ Everything is an environment variable (`.env` is read on start-up; see [`.env.ex
 | `DEEPGRAM_LANGUAGE` | `hi` | Hindi model; transcribes Hinglish with its English words (measured). `en` / `en-IN` for English-only callers. `multi` dropped a Hindi sentence in our test. |
 | `VARTALOOP_STT_URL` | `ws://localhost:8090` | WebSocket base URL of a `vstt-server` (Vartaloop STT); the agent connects to `{url}/v1/stt/stream` |
 | `VARTALOOP_STT_LANGUAGE` | `hi` | transcription language for Vartaloop STT |
+| `VARTALOOP_STT_ENDPOINTING_MS` | `160` | silence after which Vartaloop STT sends the final transcript |
+| `STT_FALLBACK` | `0` | `1`: when the chosen STT fails in mid-call, the other one takes over |
 | `VARTALOOP_STT_API_KEY` | — | only if the `vstt-server` needs a key (`--api-keys`); sent as `x-api-key` |
 | `LLM_PROVIDER` | `anthropic` | `anthropic` (Claude) or `openai`; only that provider's key is needed |
 | `ANTHROPIC_API_KEY` | — | required when `LLM_PROVIDER=anthropic` |
@@ -116,9 +118,12 @@ agent-dispatch metadata. The default is **Deepgram**, so nothing changes unless 
 
 - **Deepgram** (`deepgram.STT`, `nova-3`) — the measured default above. Cloud, no extra infrastructure.
 - **Vartaloop** (`vartaloop.STT`) — streams 16 kHz PCM to a `vstt-server` over `WS {VARTALOOP_STT_URL}/v1/stt/stream`
-  and emits interim and final transcripts. The server does **no** endpointing; the agent's VAD and turn detector drive
-  finalize (the plugin sets `manual_flush=True`, so the framework sends `finalize` on end of turn). Point
-  `VARTALOOP_STT_URL` at a server you run locally (`ws://localhost:8090`) or reach over an SSH tunnel.
+  and emits interim and final transcripts. The server ends an utterance itself after `VARTALOOP_STT_ENDPOINTING_MS` of
+  silence, the way Deepgram does, so the LLM starts on the complete sentence while the VAD and the turn detector are
+  still deciding. Point `VARTALOOP_STT_URL` at a server you run locally (`ws://localhost:8090`) or reach over an SSH tunnel.
+
+With `STT_FALLBACK=1` a call survives the loss of its STT: the other one takes over, and the first is tried again in the
+background. The latency panel names the STT that really heard each turn.
 
 To host the public demo with Vartaloop STT selectable, two deployment-side steps remain (out of scope for this example,
 and gated on infrastructure access):
@@ -135,7 +140,7 @@ and gated on infrastructure access):
 2. The browser connects, publishes its microphone, and registers a handler for the `lk.transcription` text-stream topic.
 3. The LiveKit server sees a new room and dispatches the worker (`lk agent dev` registered it). The worker runs
    `entrypoint()`: builds the `AgentSession`, opens the Vartaloop WebSocket (`tts.prewarm()`), joins, and says the greeting.
-4. Each user turn: VAD detects end of speech → the chosen STT returns the transcript → Claude (or OpenAI) streams a reply → the plugin
+4. Each user turn: the chosen STT returns the transcript a moment after the last word → Claude (or OpenAI) starts a reply → VAD and turn detector confirm the turn is over → the plugin
    cuts it into sentences and streams each to Vartaloop → 24 kHz PCM frames go onto the agent's audio track.
 5. The agent publishes transcripts for both sides. User segments carry `lk.transcribed_track_id`; the client uses that
    to put them on the right. Segments update in place by `lk.segment_id`, so the agent's bubble grows as it speaks.
@@ -149,7 +154,7 @@ turn is over, and the gap from that decision to the first audio. `agent.py` sets
 |---|---|---|
 | end of speech | Silero VAD, `min_silence_duration=0.4` | first, cheap signal that the user paused |
 | end of turn | `TurnHandlingOptions(turn_detection=inference.TurnDetector(local_fallback=True), endpointing=EndpointingOptions(mode="dynamic", min_delay=0.3, max_delay=3.0))` | a small transformer reads the transcript so far and predicts whether the sentence is finished (English and Hindi). It waits `min_delay` 0.3 s when the turn is clearly over and up to `max_delay` 3 s when the user is mid-thought, so "I want to book a… " is not cut off. Hosted on LiveKit Cloud; the bundled local model elsewhere. |
-| STT | Deepgram `interim_results`, `no_delay`, `endpointing_ms=25` | partial transcripts stream in while the user is still speaking |
+| STT | Deepgram `interim_results`, `no_delay`, `endpointing_ms=25`; Vartaloop `endpointing_ms=160` | partial transcripts stream in while the user is still speaking, and the final is there before the turn is declared over |
 | LLM start | `PreemptiveGenerationOptions(enabled=True)` | the LLM starts on the interim transcript while the turn detector is still deciding; a wrong guess is discarded, a right one hides most of the end-of-utterance delay |
 | LLM | Claude via `anthropic.LLM(max_tokens=300, caching="ephemeral")` | the system prompt is cached on Anthropic's side after the first turn; replies are bounded |
 | TTS | Vartaloop, `tts.prewarm()` | WebSocket opened before the greeting; each sentence streams as the LLM finishes it, first frame in tens of milliseconds |

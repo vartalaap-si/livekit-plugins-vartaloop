@@ -73,8 +73,17 @@ stt = vartaloop.STT(language="hi", interim_results=True)
 session = AgentSession(stt=stt, llm=..., tts=...)
 ```
 
-It streams 16 kHz PCM and emits interim and final transcripts. The server does no endpointing, so the recognizer sets
-`manual_flush=True` and the agent's VAD and turn detector drive finalize. `language="hi"` transcribes Hindi and Hinglish.
+It streams 16 kHz PCM and emits interim transcripts, and finals with word times and confidence. `language="hi"` transcribes
+Hindi and Hinglish. `stt.recognize(...)` sends a whole recording to `POST /v1/stt`.
+
+The server ends an utterance itself after `endpointing_ms` of silence (160 by default) and has the final ready at that moment,
+so the session's LLM can start on the complete sentence while the VAD and the turn detector are still deciding. The
+framework's flush at the end of a turn still works (`manual_flush=True`) and brings whatever no final has carried yet. With
+`endpointing_ms=0` only that flush ends an utterance; that is also how the plugin talks to servers older than this option.
+
+If the connection breaks, the stream reconnects and sends again the audio no final has covered, so no words are lost. For a
+server that stays away, put the recognizer in the framework's `stt.FallbackAdapter` with a second one behind it.
+
 The `examples/livekit-voice-agent/` demo switches between this and Deepgram from the web page.
 
 ## Examples

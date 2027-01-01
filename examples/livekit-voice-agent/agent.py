@@ -44,6 +44,7 @@ from livekit.agents import (
     cli,
     inference,
     llm,
+    stt,
 )
 from livekit.plugins import anthropic, deepgram, openai, silero, vartaloop
 
@@ -88,6 +89,15 @@ VARTALOOP_STT_URL = os.getenv("VARTALOOP_STT_URL", "ws://localhost:8090")
 
 #: Language for the Vartaloop STT: ``hi`` (Hindi / Hinglish, default), ``en`` or ``auto``.
 VARTALOOP_STT_LANGUAGE = os.getenv("VARTALOOP_STT_LANGUAGE", "hi")
+
+#: Silence after which the Vartaloop STT ends an utterance and sends its final transcript. The LLM
+#: starts on that transcript while the VAD and the turn detector are still deciding.
+VARTALOOP_STT_ENDPOINTING_MS = int(os.getenv("VARTALOOP_STT_ENDPOINTING_MS", "160"))
+
+#: ``1``: when the chosen STT fails in the middle of a call, the other one takes over and the call
+#: goes on (the first is tried again in the background). The page's latency panel names the STT that
+#: really heard each turn. ``0`` (default): the chosen STT or nothing.
+STT_FALLBACK = os.getenv("STT_FALLBACK", "0").lower() in ("1", "true", "yes")
 
 #: Which LLM writes the replies: ``anthropic`` (Claude) or ``openai``. Both plugins stream
 #: tokens, so the first sentence reaches Vartaloop before the reply is finished either way.
@@ -191,29 +201,34 @@ def build_llm() -> anthropic.LLM | openai.LLM:
     )
 
 
-def build_stt(provider: str) -> deepgram.STT | vartaloop.STT:
+def build_stt(provider: str) -> stt.STT:
     """Pick the STT from the page's choice (``deepgram`` or ``vartaloop``).
 
-    Both stream interim transcripts, which is what the turn detector and preemptive generation
-    feed on. Deepgram does its own end-of-speech detection; the Vartaloop STT does not, so its
-    plugin finalizes on the framework's flush (VAD + turn detector) instead — same session wiring.
+    Both stream interim transcripts and both end an utterance by themselves after a short pause, so
+    the turn detector and preemptive generation have the complete sentence early: same session
+    wiring, comparable numbers.
     """
-    if provider == "vartaloop":
-        return vartaloop.STT(
-            language=VARTALOOP_STT_LANGUAGE,
-            base_url=VARTALOOP_STT_URL,
-            interim_results=True,
-        )
+    ours = vartaloop.STT(
+        language=VARTALOOP_STT_LANGUAGE,
+        base_url=VARTALOOP_STT_URL,
+        interim_results=True,
+        endpointing_ms=VARTALOOP_STT_ENDPOINTING_MS,
+    )
+    if provider == "vartaloop" and not STT_FALLBACK:
+        return ours
     # interim_results + no_delay: Deepgram streams partial transcripts as the user speaks.
     # endpointing_ms is Deepgram's own silence trigger; kept short because the turn detector,
     # not Deepgram, decides the turn.
-    return deepgram.STT(
+    theirs = deepgram.STT(
         model="nova-3",
         language=DEEPGRAM_LANGUAGE,
         interim_results=True,
         no_delay=True,
         endpointing_ms=25,
     )
+    if not STT_FALLBACK:
+        return theirs
+    return stt.FallbackAdapter([ours, theirs] if provider == "vartaloop" else [theirs, ours])
 
 
 def prewarm(proc: JobProcess) -> None:
@@ -336,18 +351,64 @@ async def entrypoint(ctx: JobContext) -> None:
         ),
     )
 
-    # Per-turn latency. Every assistant message carries a MetricsReport: end_of_turn_delay
-    # (speech stopped -> turn decided), transcription_delay, llm_node_ttft (first token),
-    # tts_node_ttfb (first audio byte). These are the numbers to watch when tuning a voice
-    # agent; they go to the log, nowhere else.
+    # Per-turn latency. The numbers arrive split across two chat items: the USER message carries
+    # transcription_delay (STT: end of speech -> transcript) and end_of_turn_delay; the ASSISTANT
+    # message carries llm_node_ttft (first token), tts_node_ttfb (first audio byte) and e2e_latency
+    # (speech stopped -> first audio out). We keep the user numbers, pair them with the assistant's,
+    # log the lot, and forward a compact summary to the page on the ``vartaloop.metrics`` text topic
+    # so the demo can draw a live latency panel. These are the agent's own (server-side) numbers;
+    # the page times the browser round-trip for itself. transcription_delay is framework-timed, so
+    # it is reported the same way whether the caller picked Deepgram or the Vartaloop STT.
+    last_user_metrics: dict = {}
+
+    def _ms(value: object) -> int | None:
+        return round(value * 1000) if isinstance(value, (int, float)) else None
+
     @session.on("conversation_item_added")
     def _on_item(ev: ConversationItemAddedEvent) -> None:
-        if isinstance(ev.item, llm.ChatMessage) and ev.item.role == "assistant" and ev.item.metrics:
-            report = {
-                k: round(v, 3) if isinstance(v, (int, float)) else v
-                for k, v in ev.item.metrics.items()
+        item = ev.item
+        if not isinstance(item, llm.ChatMessage):
+            return
+        if item.role == "user":
+            # Reset on every user turn so a typed turn (no STT) never shows a stale number.
+            last_user_metrics.clear()
+            if item.metrics:
+                last_user_metrics.update(item.metrics)
+            return
+        if item.role != "assistant" or not item.metrics:
+            return
+        report = {
+            k: round(v, 3) if isinstance(v, (int, float)) else v
+            for k, v in {**last_user_metrics, **item.metrics}.items()
+        }
+        logger.info("turn metrics %s", report)
+        llm_ttft = _ms(item.metrics.get("llm_node_ttft"))
+        if llm_ttft is None:
+            # A greeting or a say(): no LLM turn, so there is no round-trip worth showing.
+            last_user_metrics.clear()
+            return
+        heard_by = last_user_metrics.get("stt_metadata") or {}
+        payload = json.dumps(
+            {
+                "v": 1,
+                # who really heard this turn: with STT_FALLBACK it may not be the chosen one
+                "stt": str(heard_by.get("model_provider") or chosen["stt"]).lower(),
+                "stt_ms": _ms(last_user_metrics.get("transcription_delay")),
+                "eou_ms": _ms(last_user_metrics.get("end_of_turn_delay")),
+                "llm_ms": llm_ttft,
+                "tts_ms": _ms(item.metrics.get("tts_node_ttfb")),
+                "e2e_ms": _ms(item.metrics.get("e2e_latency")),
             }
-            logger.info("turn metrics %s", report)
+        )
+        last_user_metrics.clear()
+
+        async def _send() -> None:
+            try:
+                await ctx.room.local_participant.send_text(payload, topic="vartaloop.metrics")
+            except Exception as exc:  # noqa: BLE001 — telemetry must never break a turn
+                logger.debug("could not send latency metrics to the page: %s", exc)
+
+        asyncio.create_task(_send())
 
     # ``session.start`` publishes the agent's audio track and, by default, streams both the
     # user's and the agent's transcripts to the room on the ``lk.transcription`` text-stream
