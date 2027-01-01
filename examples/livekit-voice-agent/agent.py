@@ -44,6 +44,7 @@ from livekit.agents import (
     cli,
     inference,
     llm,
+    stt,
 )
 from livekit.plugins import anthropic, deepgram, openai, silero, vartaloop
 
@@ -88,6 +89,15 @@ VARTALOOP_STT_URL = os.getenv("VARTALOOP_STT_URL", "ws://localhost:8090")
 
 #: Language for the Vartaloop STT: ``hi`` (Hindi / Hinglish, default), ``en`` or ``auto``.
 VARTALOOP_STT_LANGUAGE = os.getenv("VARTALOOP_STT_LANGUAGE", "hi")
+
+#: Silence after which the Vartaloop STT ends an utterance and sends its final transcript. The LLM
+#: starts on that transcript while the VAD and the turn detector are still deciding.
+VARTALOOP_STT_ENDPOINTING_MS = int(os.getenv("VARTALOOP_STT_ENDPOINTING_MS", "160"))
+
+#: ``1``: when the chosen STT fails in the middle of a call, the other one takes over and the call
+#: goes on (the first is tried again in the background). The page's latency panel names the STT that
+#: really heard each turn. ``0`` (default): the chosen STT or nothing.
+STT_FALLBACK = os.getenv("STT_FALLBACK", "0").lower() in ("1", "true", "yes")
 
 #: Which LLM writes the replies: ``anthropic`` (Claude) or ``openai``. Both plugins stream
 #: tokens, so the first sentence reaches Vartaloop before the reply is finished either way.
@@ -191,29 +201,34 @@ def build_llm() -> anthropic.LLM | openai.LLM:
     )
 
 
-def build_stt(provider: str) -> deepgram.STT | vartaloop.STT:
+def build_stt(provider: str) -> stt.STT:
     """Pick the STT from the page's choice (``deepgram`` or ``vartaloop``).
 
-    Both stream interim transcripts, which is what the turn detector and preemptive generation
-    feed on. Deepgram does its own end-of-speech detection; the Vartaloop STT does not, so its
-    plugin finalizes on the framework's flush (VAD + turn detector) instead — same session wiring.
+    Both stream interim transcripts and both end an utterance by themselves after a short pause, so
+    the turn detector and preemptive generation have the complete sentence early: same session
+    wiring, comparable numbers.
     """
-    if provider == "vartaloop":
-        return vartaloop.STT(
-            language=VARTALOOP_STT_LANGUAGE,
-            base_url=VARTALOOP_STT_URL,
-            interim_results=True,
-        )
+    ours = vartaloop.STT(
+        language=VARTALOOP_STT_LANGUAGE,
+        base_url=VARTALOOP_STT_URL,
+        interim_results=True,
+        endpointing_ms=VARTALOOP_STT_ENDPOINTING_MS,
+    )
+    if provider == "vartaloop" and not STT_FALLBACK:
+        return ours
     # interim_results + no_delay: Deepgram streams partial transcripts as the user speaks.
     # endpointing_ms is Deepgram's own silence trigger; kept short because the turn detector,
     # not Deepgram, decides the turn.
-    return deepgram.STT(
+    theirs = deepgram.STT(
         model="nova-3",
         language=DEEPGRAM_LANGUAGE,
         interim_results=True,
         no_delay=True,
         endpointing_ms=25,
     )
+    if not STT_FALLBACK:
+        return theirs
+    return stt.FallbackAdapter([ours, theirs] if provider == "vartaloop" else [theirs, ours])
 
 
 def prewarm(proc: JobProcess) -> None:
@@ -372,10 +387,12 @@ async def entrypoint(ctx: JobContext) -> None:
             # A greeting or a say(): no LLM turn, so there is no round-trip worth showing.
             last_user_metrics.clear()
             return
+        heard_by = last_user_metrics.get("stt_metadata") or {}
         payload = json.dumps(
             {
                 "v": 1,
-                "stt": chosen["stt"],
+                # who really heard this turn: with STT_FALLBACK it may not be the chosen one
+                "stt": str(heard_by.get("model_provider") or chosen["stt"]).lower(),
                 "stt_ms": _ms(last_user_metrics.get("transcription_delay")),
                 "eou_ms": _ms(last_user_metrics.get("end_of_turn_delay")),
                 "llm_ms": llm_ttft,
