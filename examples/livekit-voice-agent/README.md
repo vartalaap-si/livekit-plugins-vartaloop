@@ -122,8 +122,10 @@ agent-dispatch metadata. The default is **Deepgram**, so nothing changes unless 
   silence, the way Deepgram does, so the LLM starts on the complete sentence while the VAD and the turn detector are
   still deciding. Point `VARTALOOP_STT_URL` at a server you run locally (`ws://localhost:8090`) or reach over an SSH tunnel.
 
-With `STT_FALLBACK=1` a call survives the loss of its STT: the other one takes over, and the first is tried again in the
-background. The latency panel names the STT that really heard each turn.
+When the connection to the STT breaks in the middle of a call, the agent tries again every half second for 30 seconds.
+`vartaloop.STT` keeps what the caller says meanwhile and sends it when the server is back, so no word is lost. With
+`STT_FALLBACK=1` the other STT takes over instead, within a second, and the first is tried again in the background: shorter
+silence, but the sentence that was being spoken is cut. The latency panel names the STT that really heard each turn.
 
 To host the public demo with Vartaloop STT selectable, two deployment-side steps remain (out of scope for this example,
 and gated on infrastructure access):
