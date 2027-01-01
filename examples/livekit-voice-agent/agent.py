@@ -31,6 +31,7 @@ import os
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
 from livekit.agents import (
+    APIConnectOptions,
     Agent,
     AgentServer,
     AgentSession,
@@ -40,6 +41,7 @@ from livekit.agents import (
     JobContext,
     JobProcess,
     PreemptiveGenerationOptions,
+    SessionConnectOptions,
     TurnHandlingOptions,
     cli,
     inference,
@@ -348,6 +350,13 @@ async def entrypoint(ctx: JobContext) -> None:
             interruption=InterruptionOptions(
                 mode="vad", min_duration=0.4, resume_false_interruption=True
             ),
+        ),
+        # The STT server restarts, or the line to it breaks: knock every half second for 30 s, so the
+        # call goes on a moment after it is back. That is as long as the Vartaloop STT keeps what was
+        # said meanwhile; it goes in then, and no word is lost. (LiveKit's own 3 tries end after 4 s.
+        # Then it starts over with a new stream, without the words spoken before that.)
+        conn_options=SessionConnectOptions(
+            stt_conn_options=APIConnectOptions(max_retry=60, retry_interval=0.5)
         ),
     )
 
