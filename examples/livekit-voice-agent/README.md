@@ -192,6 +192,7 @@ behind the portal sign-in. What changes compared to the laptop run, all through 
 |---|---|---|
 | who pays for speech | the page POSTs `{"key": <the user's short-lived playground key>}` to `/token` | the token server checks the key against the Vartaloop API, encrypts it with `AGENT_SHARED_SECRET` (Fernet) into the agent-dispatch metadata, and the agent synthesises with it: the conversation is metered to that user's project. `ALLOW_ANONYMOUS=false` refuses tokens without a key. |
 | only our rooms | `AGENT_NAME=vartaloop-demo` on both processes | explicit dispatch: the worker joins only rooms whose token named it |
+| speech to text in the portal's page | `POST /stt-token` with the portal sign-in; `VARTALOOP_STT_URL`, `VARTALOOP_STT_API_KEY`, `STT_PUBLIC_URL`, `STT_ACCESS` (`preview` or `signed-in`), `STT_TOKEN_TTL_SECONDS`, `STT_TOKENS_PER_IP_PER_HOUR` | the key stays here; the page gets a token that ends by itself and the address of the WebSocket |
 | abuse | `TOKENS_PER_IP_PER_HOUR`, `MAX_SESSION_SECONDS` | per-address budget of conversations; a goodbye and room close after the cap |
 | page on a CDN, tokens elsewhere | `ALLOWED_ORIGINS`, `ROUTE_PREFIX`, `SERVE_STATIC=false`, `TRUST_X_FORWARDED_FOR` | CORS for the portal origin, routes under the prefix the load balancer forwards |
 | private TTS path | `VARTALOOP_BASE_URL` | the worker next to a Vartaloop server talks to it directly |

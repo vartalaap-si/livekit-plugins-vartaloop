@@ -11,6 +11,8 @@ Endpoints (all under ``ROUTE_PREFIX``, empty by default):
     GET /token?room=R&identity=I
                           -> {"url": LIVEKIT_URL, "token": "<jwt>", "room": R, "identity": I}
                           ``room`` and ``identity`` are optional; random ones are made up.
+    POST /stt-token       -> {"access_token": "…", "expires_in": 60, "url": "wss://…/v1/listen"}
+                          for the speech-to-text page of the portal; see ``STT_TOKEN_TTL_SECONDS``.
     GET /healthz          -> {"ok": true}
 
 The token lets the holder join one room, publish their microphone and subscribe to the
@@ -31,6 +33,7 @@ Nothing here is specific to Vartaloop: it is the standard LiveKit pattern, kept 
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -105,6 +108,21 @@ ALLOW_ANONYMOUS = os.getenv("ALLOW_ANONYMOUS", "true").lower() == "true"
 #: (``GET /portal/v1/me``) whether that account is an admin and refuses anyone else.
 REQUIRE_ADMIN = os.getenv("REQUIRE_ADMIN", "false").lower() == "true"
 
+#: Speech to text in a browser (the portal's Speech to Text page, stt.vartaloop.ai). The page
+#: speaks to the STT server itself, but it cannot hold a key, so ``POST /stt-token`` asks that
+#: server for a token with the key kept here (``VARTALOOP_STT_URL`` and ``VARTALOOP_STT_API_KEY``,
+#: the same two the agent uses) and hands out the token and the address to use it at. A token
+#: opens connections for ``STT_TOKEN_TTL_SECONDS`` and ends by itself; the server limits how many
+#: people with a token speak at the same time and for how long.
+STT_URL = os.getenv("VARTALOOP_STT_URL", "")
+STT_API_KEY = os.getenv("VARTALOOP_STT_API_KEY", "")
+STT_PUBLIC_URL = os.getenv("STT_PUBLIC_URL", "wss://api.vartaloop.ai/v1/listen")
+STT_TOKEN_TTL_SECONDS = int(os.getenv("STT_TOKEN_TTL_SECONDS", "60"))
+STT_TOKENS_PER_IP_PER_HOUR = int(os.getenv("STT_TOKENS_PER_IP_PER_HOUR", "120"))
+#: Who gets one: ``preview`` = admins and preview accounts of the portal (the alpha),
+#: ``signed-in`` = every portal account. There is no way without a portal sign-in.
+STT_ACCESS = os.getenv("STT_ACCESS", "preview")
+
 _fernet = Fernet(AGENT_SHARED_SECRET.encode()) if AGENT_SHARED_SECRET else None
 
 
@@ -113,26 +131,31 @@ _fernet = Fernet(AGENT_SHARED_SECRET.encode()) if AGENT_SHARED_SECRET else None
 # ---------------------------------------------------------------------------------------
 
 _recent_tokens: dict[str, deque[float]] = defaultdict(deque)
+_recent_stt_tokens: dict[str, deque[float]] = defaultdict(deque)
 
 
 def client_ip(request: web.Request) -> str:
     if TRUST_X_FORWARDED_FOR:
-        forwarded = request.headers.get("X-Forwarded-For", "")
-        if forwarded:
-            # Google's load balancer appends "<client>, <lb>"; the first entry is the client.
-            return forwarded.split(",")[0].strip()
+        hops = [
+            h.strip() for h in request.headers.get("X-Forwarded-For", "").split(",") if h.strip()
+        ]
+        if hops:
+            # Google's load balancer appends "<client>,<load balancer>" to whatever the caller
+            # sent, so the client is the last but one; anything before it can be made up.
+            return hops[-2] if len(hops) > 1 else hops[0]
     return request.remote or "unknown"
 
 
-def over_limit(ip: str) -> bool:
+def over_limit(ip: str, budget: int | None = None, recent: dict | None = None) -> bool:
     """Record one token for ``ip`` and say whether it exceeded the hourly budget."""
-    if TOKENS_PER_IP_PER_HOUR <= 0:
+    budget = TOKENS_PER_IP_PER_HOUR if budget is None else budget
+    if budget <= 0:
         return False
     now = time.monotonic()
-    window = _recent_tokens[ip]
+    window = (_recent_tokens if recent is None else recent)[ip]
     while window and now - window[0] > 3600:
         window.popleft()
-    if len(window) >= TOKENS_PER_IP_PER_HOUR:
+    if len(window) >= budget:
         return True
     window.append(now)
     return False
@@ -160,10 +183,10 @@ async def vartaloop_key_is_valid(key: str) -> bool:
         return False
 
 
-async def caller_is_admin(authorization: str) -> bool:
-    """Whether the portal sign-in in ``authorization`` belongs to a portal admin."""
+async def portal_user(authorization: str) -> dict | None:
+    """The portal account whose sign-in is in ``authorization``; None when it is not one."""
     if not authorization.startswith("Bearer ") or len(authorization) > 4096:
-        return False
+        return None
     try:
         async with (
             aiohttp.ClientSession() as http,
@@ -174,12 +197,18 @@ async def caller_is_admin(authorization: str) -> bool:
             ) as resp,
         ):
             if resp.status != 200:
-                return False
+                return None
             me = await resp.json()
-    except (aiohttp.ClientError, ValueError) as exc:
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
         logger.warning("could not check the caller's portal account: %s", exc)
-        return False
-    return isinstance(me, dict) and (me.get("user") or {}).get("admin") is True
+        return None
+    user = me.get("user") if isinstance(me, dict) else None
+    return user if isinstance(user, dict) else None
+
+
+async def caller_is_admin(authorization: str) -> bool:
+    """Whether the portal sign-in in ``authorization`` belongs to a portal admin."""
+    return ((await portal_user(authorization)) or {}).get("admin") is True
 
 
 def mint_token(
@@ -270,6 +299,46 @@ async def handle_token(request: web.Request) -> web.Response:
     return web.json_response({"url": LIVEKIT_URL, "token": jwt, "room": room, "identity": identity})
 
 
+async def handle_stt_token(request: web.Request) -> web.Response:
+    """``POST /stt-token``: what the speech-to-text page needs to open its WebSocket."""
+    if not STT_URL or not STT_API_KEY:
+        raise web.HTTPServiceUnavailable(text="speech to text is not set up here")
+    user = await portal_user(request.headers.get("Authorization", ""))
+    if user is None:
+        raise web.HTTPUnauthorized(text="sign in to the portal first")
+    if STT_ACCESS != "signed-in" and not (user.get("admin") is True or user.get("preview") is True):
+        raise web.HTTPForbidden(text="speech to text is in alpha and not open for this account")
+    ip = client_ip(request)
+    if over_limit(ip, STT_TOKENS_PER_IP_PER_HOUR, _recent_stt_tokens):
+        logger.warning("speech-to-text rate limit hit for %s", ip)
+        raise web.HTTPTooManyRequests(text="too many sessions from this address this hour")
+    grant_url = STT_URL.replace("ws", "http", 1).rstrip("/") + "/v1/auth/grant"
+    try:
+        async with (
+            aiohttp.ClientSession() as http,
+            http.post(
+                grant_url,
+                headers={"x-api-key": STT_API_KEY},
+                json={"ttl_seconds": STT_TOKEN_TTL_SECONDS},
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as resp,
+        ):
+            if resp.status != 200:
+                logger.warning(
+                    "the speech-to-text server answered %s to a token request", resp.status
+                )
+                raise web.HTTPBadGateway(text="the speech-to-text server gave no token")
+            grant = await resp.json()
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+        logger.warning("could not reach the speech-to-text server: %s", exc)
+        raise web.HTTPBadGateway(text="the speech-to-text server is not reachable") from None
+    logger.info("speech-to-text token for ip=%s admin=%s", ip, user.get("admin") is True)
+    answer = {"access_token": grant["access_token"], "expires_in": grant["expires_in"]}
+    return web.json_response(
+        {**answer, "url": STT_PUBLIC_URL}, headers={"Cache-Control": "no-store"}
+    )
+
+
 async def handle_health(_: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
@@ -345,6 +414,7 @@ def make_app() -> web.Application:
     app.router.add_get(f"{ROUTE_PREFIX}/voices", handle_voices)
     app.router.add_get(f"{ROUTE_PREFIX}/token", handle_token)
     app.router.add_post(f"{ROUTE_PREFIX}/token", handle_token)
+    app.router.add_post(f"{ROUTE_PREFIX}/stt-token", handle_stt_token)
     if SERVE_STATIC:
         app.router.add_get(f"{ROUTE_PREFIX}/", handle_index)
         # Everything else under the prefix is a static file from web/ (app.js, styles.css).
