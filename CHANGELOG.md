@@ -10,7 +10,7 @@ Needs `livekit-agents` 1.9.8 or `@livekit/agents` 1.12.1, or newer.
 - **16 and 8 kHz output** with `sample_rate` (`sampleRate`), resampled on the server.
 - Node.js: a Hindi reply is spoken sentence by sentence. The danda (`।`) did not end a sentence there, so the whole reply waited for the LLM to finish.
 - Node.js: the package builds on its own (`cd js && npm install && npm run build`).
-- A sentence of punctuation alone (`...`) no longer fails the reply.
+- A sentence of punctuation alone (`...`) no longer fails the reply, and neither does one that the server breaks off in the middle: the next sentence follows.
 - `roman_hindi` (`romanHindi`): `auto` or `off`.
 - 408 and 429 are retried like 5xx; the other 4xx still fail at once.
 
