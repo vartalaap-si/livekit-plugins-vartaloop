@@ -792,6 +792,26 @@ def test_angle_brackets_that_are_not_tags_are_spoken():
     assert _carry(["<button>."]) == ["<button>."]
 
 
+@pytest.mark.parametrize("size", [1, 3, 7, 1000])
+@pytest.mark.asyncio
+async def test_the_transcript_has_no_tags_wherever_the_llm_cuts_its_text(size):
+    from livekit.plugins.vartaloop import without_tags
+
+    async def read(text: str) -> str:
+        async def llm():
+            for i in range(0, len(text), size):
+                yield text[i : i + size]
+
+        return "".join([piece async for piece in without_tags(llm())])
+
+    reply = (
+        "<very> <cheerful> नमस्ते! </cheerful> जी<laughs> हाँ, <pause> 3 < 5 है। <button> दबाइए <sighs>"
+    )
+    assert await read(reply) == "नमस्ते! जी हाँ, 3 < 5 है। <button> दबाइए"
+    assert await read("cut off <chee") == "cut off <chee"
+    assert await read("<laughs>") == ""
+
+
 async def test_tagged_text_through_the_default_tokenizer():
     from livekit.agents import tokenize
     from livekit.plugins.vartaloop._tags import TagCarry

@@ -25,6 +25,7 @@ next and a message that holds nothing but tags is refused (``400 nothing to say`
 from __future__ import annotations
 
 import re
+from collections.abc import AsyncIterable, AsyncIterator
 
 MOODS = frozenset(
     "whispers shouts slow fast softly enunciated highpitch lowpitch happy excited cheerful "
@@ -50,6 +51,7 @@ ALL_TAGS = MOODS | SOUNDS | PAUSES | INTENSITY | {"neutral"}
 
 _TAG = re.compile(r"<(/?)([A-Za-z]+)>")
 _SPACES = re.compile(r"[ \t]{2,}")
+_CUT_TAG = re.compile(r"</?[A-Za-z]*$")
 
 
 def is_expressive(voice: str) -> bool:
@@ -84,6 +86,26 @@ def strip_tags(text: str) -> str:
         return "" if m.group(2).lower() in ALL_TAGS else m.group(0)
 
     return _SPACES.sub(" ", _TAG.sub(drop, text)).strip()
+
+
+async def without_tags(text: AsyncIterable[str]) -> AsyncIterator[str]:
+    """The text of a reply as people should read it: without the expressive tags.
+
+    For the transcript that an agent sends to the frontend::
+
+        def transcription_node(self, text, model_settings):
+            return vartaloop.without_tags(text)
+    """
+    written = shown = ""
+    async for piece in text:
+        written += piece
+        # the LLM's text may cut a tag in two: what could be one waits for its end
+        clean = strip_tags(_CUT_TAG.sub("", written))
+        if len(clean) > len(shown):
+            yield clean[len(shown) :]
+            shown = clean
+    if rest := strip_tags(written)[len(shown) :]:
+        yield rest
 
 
 def _has_words(text: str) -> bool:

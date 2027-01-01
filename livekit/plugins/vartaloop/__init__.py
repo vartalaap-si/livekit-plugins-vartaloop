@@ -19,11 +19,20 @@ Hinglish and Indian-language speech-to-text and text-to-speech over the Vartaloo
 https://docs.livekit.io/agents/integrations/tts/ for how the plugins fit into an AgentSession.
 """
 
+from ._tags import without_tags
 from .stt import STT, SpeechStream
 from .tts import TTS, ChunkedStream, SynthesizeStream
 from .version import __version__
 
-__all__ = ["STT", "SpeechStream", "TTS", "ChunkedStream", "SynthesizeStream", "__version__"]
+__all__ = [
+    "STT",
+    "SpeechStream",
+    "TTS",
+    "ChunkedStream",
+    "SynthesizeStream",
+    "without_tags",
+    "__version__",
+]
 
 from livekit.agents import Plugin
 

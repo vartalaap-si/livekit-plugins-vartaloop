@@ -14,7 +14,7 @@ import { type IncomingMessage, type ServerResponse, createServer } from 'node:ht
 import { type AddressInfo, type Socket, createServer as createTcpServer } from 'node:net';
 import { describe, expect, it, vi } from 'vitest';
 import { type WebSocket, WebSocketServer } from 'ws';
-import { TagCarry } from './tags.js';
+import { TagCarry, withoutTags } from './tags.js';
 import { TTS, type TTSOptions, _hasSpeech, _prepareText, _toVartaloopBody } from './tts.js';
 
 // One 80 ms frame of 24 kHz mono s16le, the size of the server's first binary message.
@@ -389,12 +389,11 @@ describe('Vartaloop streaming pool', () => {
 
     const vartaloop = new TTS({ apiKey: 'test-key', baseUrl: baseURL });
     try {
-      expect(
-        await synthesizeTurn(vartaloop, ['dropping turn.'], {
-          ...DEFAULT_API_CONNECT_OPTIONS,
-          maxRetry: 0,
-        }),
-      ).toHaveLength(0);
+      const cut = await synthesizeTurn(vartaloop, ['dropping turn.'], {
+        ...DEFAULT_API_CONNECT_OPTIONS,
+        maxRetry: 0,
+      });
+      expect(cut.some((event) => event.final)).toBe(false);
       expect(await synthesizeTurn(vartaloop, ['recovery turn.'])).not.toHaveLength(0);
       expect(server.connectionCount()).toBe(2);
     } finally {
@@ -532,12 +531,33 @@ describe('Vartaloop chunked synthesis', () => {
     }
   });
 
+  it('passes on the first piece of the body without waiting for the next', async () => {
+    let finish = () => {};
+    const http = await startHttpServer((_req, _body, res) => {
+      res.writeHead(200);
+      res.write(Buffer.alloc(FRAME_BYTES, 3));
+      finish = () => res.end();
+    });
+    const vartaloop = new TTS({ apiKey: 'test-key', baseUrl: http.baseURL });
+    try {
+      const stream = vartaloop.synthesize('Namaste duniya.');
+      const first = await waitFor(stream.next());
+      finish();
+      const events = [first.value as tts.SynthesizedAudio, ...(await collect(stream))];
+      expect(audioOf(events).equals(Buffer.alloc(FRAME_BYTES, 3))).toBe(true);
+    } finally {
+      finish();
+      await vartaloop.close();
+      await http.close();
+    }
+  });
+
   it('does not retry a body truncated after audio was heard: the error is final', async () => {
     let hits = 0;
     const http = await startHttpServer((_req, _body, res) => {
       hits++;
       res.writeHead(200, { 'content-type': 'audio/pcm;rate=24000;channels=1' });
-      // One full 100 ms frame (the byte stream's frame size), then the connection drops.
+      // 100 ms of audio, then the connection drops.
       res.write(Buffer.alloc(4800, 6));
       setTimeout(() => res.destroy(), 5);
     });
@@ -552,7 +572,6 @@ describe('Vartaloop chunked synthesis', () => {
           retryIntervalMs: 0,
         }),
       );
-      expect(events).toHaveLength(1);
       expect(audioOf(events).equals(Buffer.alloc(4800, 6))).toBe(true);
       const [{ error }] = await errorEvent;
       expect(error).toBeInstanceOf(APIConnectionError);
@@ -567,8 +586,8 @@ describe('Vartaloop chunked synthesis', () => {
   it('rejects a truncated body with a retryable APIConnectionError', async () => {
     const http = await startHttpServer((_req, _body, res) => {
       res.writeHead(200, { 'content-type': 'audio/pcm;rate=24000;channels=1' });
-      res.write(Buffer.alloc(FRAME_BYTES, 5));
-      // The connection drops mid-body, before the chunked encoding's terminator.
+      // Less than one frame, so nothing has been heard yet when the connection drops mid-body.
+      res.write(Buffer.alloc(100, 5));
       setTimeout(() => res.destroy(), 5);
     });
 
@@ -763,18 +782,12 @@ describe('Vartaloop streaming recovery', () => {
 });
 
 describe('Vartaloop partial audio', () => {
-  // The byte stream frames audio in 100 ms (4800 B) frames and holds the latest one back until
-  // the next arrives, so three 80 ms server frames put exactly one frame on the queue.
-  const THREE_SERVER_FRAMES = 3;
-
   it('does not retry once audio was heard: a drop mid-utterance is final, with no repeat', async () => {
     const { wss, baseURL } = await startWebSocketServer();
     const server = serveVartaloop(wss, {
       onUtterance: (ws, utterance) => {
         ws.send(JSON.stringify({ type: 'start', request_id: utterance.request_id }));
-        for (let i = 0; i < THREE_SERVER_FRAMES; i++) {
-          ws.send(Buffer.alloc(FRAME_BYTES, 1), { binary: true });
-        }
+        for (let i = 0; i < 3; i++) ws.send(Buffer.alloc(FRAME_BYTES, 1), { binary: true });
         setTimeout(() => ws.close(1011, 'mid-speech drop'), 5);
         return false;
       },
@@ -789,8 +802,8 @@ describe('Vartaloop partial audio', () => {
         maxRetry: 3,
         retryIntervalMs: 0,
       });
-      expect(events).toHaveLength(1);
-      expect(audioOf(events)).toHaveLength(4800);
+      // all of it but the 20 ms that are held back to mark the end
+      expect(audioOf(events)).toHaveLength(3 * FRAME_BYTES - 960);
 
       const [{ error }] = await errorEvent;
       expect(error).toBeInstanceOf(APIConnectionError);
@@ -1005,11 +1018,43 @@ describe('Vartaloop partial audio', () => {
   });
 });
 
+describe('Vartaloop first sound', () => {
+  it('passes on the first message of a sentence without waiting for the next', async () => {
+    const { wss, baseURL } = await startWebSocketServer();
+    let finish = () => {};
+    serveVartaloop(wss, {
+      onUtterance: (ws, { request_id }) => {
+        ws.send(JSON.stringify({ type: 'start', request_id }));
+        ws.send(Buffer.alloc(FRAME_BYTES, 1), { binary: true });
+        finish = () => ws.send(JSON.stringify({ type: 'end', request_id }));
+        return false;
+      },
+    });
+    const vartaloop = new TTS({ apiKey: 'test-key', baseUrl: baseURL });
+    const stream = vartaloop.stream();
+    try {
+      stream.pushText('Namaste ji.');
+      stream.endInput();
+      const first = await waitFor(stream.next());
+      finish();
+      const events = [first.value as tts.SynthesizedAudio];
+      for await (const event of stream) {
+        if (event !== tts.SynthesizeStream.END_OF_STREAM) events.push(event);
+      }
+      expect(audioOf(events).equals(Buffer.alloc(FRAME_BYTES, 1))).toBe(true);
+      expect(events.map((event) => event.final)).toEqual([false, false, false, true]);
+    } finally {
+      stream.close();
+      await vartaloop.close();
+      await closeWebSocketServer(wss);
+    }
+  });
+});
+
 describe('Vartaloop short flushed segment', () => {
   it('releases a flushed sentence as soon as it ends, while the input stays open', async () => {
     const { wss, baseURL } = await startWebSocketServer();
-    // One 80 ms frame per utterance: less than the byte stream's 100 ms frame, so the audio
-    // only comes out of the flush at the utterance's end.
+    // One 80 ms message per utterance. Its last frame is held back until the utterance ends.
     serveVartaloop(wss, {
       onUtterance: (ws, utterance) => {
         ws.send(JSON.stringify({ type: 'start', request_id: utterance.request_id }));
@@ -1025,12 +1070,14 @@ describe('Vartaloop short flushed segment', () => {
       stream.pushText('Namaste ji. ');
       stream.flush();
 
-      const first = await waitFor(stream.next(), 200);
-      expect(first.done).toBe(false);
-      const greeting = first.value as tts.SynthesizedAudio;
-      expect(greeting).not.toBe(tts.SynthesizeStream.END_OF_STREAM);
-      expect(audioOf([greeting]).equals(Buffer.alloc(FRAME_BYTES, 1))).toBe(true);
-      expect(greeting.final).toBe(true);
+      const greeting: tts.SynthesizedAudio[] = [];
+      while (!greeting.at(-1)?.final) {
+        const next = await waitFor(stream.next(), 200);
+        expect(next.done).toBe(false);
+        expect(next.value).not.toBe(tts.SynthesizeStream.END_OF_STREAM);
+        greeting.push(next.value as tts.SynthesizedAudio);
+      }
+      expect(audioOf(greeting).equals(Buffer.alloc(FRAME_BYTES, 1))).toBe(true);
 
       stream.pushText('Aap kaise hain aaj?');
       stream.endInput();
@@ -1040,9 +1087,9 @@ describe('Vartaloop short flushed segment', () => {
       }
       stream.close();
 
-      expect(rest).toHaveLength(1);
-      expect(rest[0]!.segmentId).not.toBe(greeting.segmentId);
-      expect(rest[0]!.final).toBe(true);
+      expect(audioOf(rest).equals(Buffer.alloc(FRAME_BYTES, 1))).toBe(true);
+      expect(rest[0]!.segmentId).not.toBe(greeting[0]!.segmentId);
+      expect(rest.at(-1)!.final).toBe(true);
     } finally {
       await vartaloop.close();
       await closeWebSocketServer(wss);
@@ -1102,11 +1149,14 @@ describe('Vartaloop segment finality', () => {
       );
 
       // Sentence 1 ends with nothing pending and its segment still open: released non-final.
-      const first = await waitFor(stream.next(), 1000);
-      const spoken = first.value as tts.SynthesizedAudio;
-      expect(spoken).not.toBe(tts.SynthesizeStream.END_OF_STREAM);
-      expect(audioOf([spoken]).equals(Buffer.alloc(FRAME_BYTES, 1))).toBe(true);
-      expect(spoken.final).toBe(false);
+      const spoken: tts.SynthesizedAudio[] = [];
+      while (audioOf(spoken).length < FRAME_BYTES) {
+        const next = await waitFor(stream.next(), 1000);
+        expect(next.value).not.toBe(tts.SynthesizeStream.END_OF_STREAM);
+        spoken.push(next.value as tts.SynthesizedAudio);
+      }
+      expect(audioOf(spoken).equals(Buffer.alloc(FRAME_BYTES, 1))).toBe(true);
+      expect(spoken.some((event) => event.final)).toBe(false);
 
       stream.endInput();
       const rest: tts.SynthesizedAudio[] = [];
@@ -1119,7 +1169,7 @@ describe('Vartaloop segment finality', () => {
       // Exactly one final frame closes the segment: the 10 ms silent marker.
       expect(rest).toHaveLength(1);
       const marker = rest[0]!;
-      expect(marker.segmentId).toBe(spoken.segmentId);
+      expect(marker.segmentId).toBe(spoken[0]!.segmentId);
       expect(marker.final).toBe(true);
       expect(marker.frame.samplesPerChannel).toBe(240);
       expect(marker.frame.sampleRate).toBe(24000);
@@ -1370,6 +1420,24 @@ describe('expressive voices (hx6_ Hinglish v6, x_ English (US), hx_ Hinglish v5)
     expect(carry(['<sad> Bad news. </sad> Good news too. <laughs> Really!'], 'excited')).toEqual([
       '<sad> Bad news. </sad> <excited> Good news too. <laughs> Really! </excited>',
     ]);
+  });
+
+  it.each([1, 3, 7, 1000])('keeps the tags out of a transcript cut every %i letters', async (n) => {
+    const read = async (text: string) => {
+      const llm = async function* () {
+        for (let i = 0; i < text.length; i += n) yield text.slice(i, i + n);
+      };
+      let out = '';
+      for await (const piece of withoutTags(llm())) out += piece;
+      return out;
+    };
+    expect(
+      await read(
+        '<very> <cheerful> नमस्ते! </cheerful> जी<laughs> हाँ, <pause> 3 < 5 है। <button> दबाइए <sighs>',
+      ),
+    ).toBe('नमस्ते! जी हाँ, 3 < 5 है। <button> दबाइए');
+    expect(await read('cut off <chee')).toBe('cut off <chee');
+    expect(await read('<laughs>')).toBe('');
   });
 
   it('removes the tags for a voice that would read them aloud, and sends romanHindi when off', () => {

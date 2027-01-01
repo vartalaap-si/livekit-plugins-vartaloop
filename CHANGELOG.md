@@ -8,9 +8,12 @@ Needs `livekit-agents` 1.9.8 or `@livekit/agents` 1.12.1, or newer.
 - **Hinglish v6 voices** (`hx6_…`) are expressive like `x_…`: moods, sounds and pauses as tags in the text. That holds for every `hx6_` voice, not only for the ones ending `_x` and `_x_en`.
 - **No wait after an interruption.** The next connection is opened in the moment the old one is dropped. At 40 ms round trip the next reply starts after 44 ms instead of 170 ms.
 - **16 and 8 kHz output** with `sample_rate` (`sampleRate`), resampled on the server.
+- **Node.js: the first sound comes 18 ms earlier**, and more on a busy server. Audio is passed on in frames of 20 ms instead of 100, so it no longer waits for the server's third message.
 - Node.js: a Hindi reply is spoken sentence by sentence. The danda (`।`) did not end a sentence there, so the whole reply waited for the LLM to finish.
 - Node.js: the package builds on its own (`cd js && npm install && npm run build`).
 - A sentence of punctuation alone (`...`) no longer fails the reply, and neither does one that the server breaks off in the middle: the next sentence follows.
+- `without_tags` (`withoutTags`) keeps the tags of the expressive voices out of the transcript on the user's screen.
+- Push to talk: with `endpointing_ms=0` (`endpointingMs: 0`) the whole turn comes back as one transcript when it is committed.
 - `roman_hindi` (`romanHindi`): `auto` or `off`.
 - 408 and 429 are retried like 5xx; the other 4xx still fail at once.
 

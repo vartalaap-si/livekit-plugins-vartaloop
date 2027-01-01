@@ -33,6 +33,9 @@ const session = new AgentSession({
 });
 ```
 
+`examples/agent.ts` is a complete agent, and the [guide](https://docs.vartaloop.ai/guides/livekit-node/) takes you from the keys to
+an agent on the phone.
+
 ## Speech-to-text
 
 `stream()`, which `AgentSession` uses, keeps one WebSocket per conversation: interim transcripts come back while the user
@@ -42,7 +45,7 @@ speaks and a final one at every pause. `recognize()` sends one recording of up t
 | --- | --- | --- |
 | `language` | `'hi'` | `hi` for Hindi and Hinglish, `en` for English, `auto` for callers who may speak either |
 | `script` | `'native'` | `native` writes Hindi in Devanagari and English in Latin letters, `roman` and `deva` write everything in one of them |
-| `endpointingMs` | `160` | the pause after which the final transcript is sent. At 160 ms it is there before the session's turn detection decides to answer. With `turnDetection: 'stt'` the same pause ends the turn: use a longer one, 500 or more |
+| `endpointingMs` | `160` | the pause after which the final transcript is sent. At 160 ms it is there before the session's turn detection decides to answer. With `turnDetection: 'stt'` the same pause ends the turn: use a longer one, 500 or more. With `turnDetection: 'manual'`, for push to talk, use `0`: the whole turn then comes back as one transcript when you commit it |
 | `expect` | `'free'` | `digits`, `amount`, `date` or `time` when that is what the agent has asked for; it decides how numbers are written |
 | `verbatim` | `false` | keep numbers as words |
 | `interimResults` | `true` | emit interim transcripts |
@@ -78,3 +81,4 @@ and applies from the next sentence, without reconnecting.
 
 The expressive voices take moods, sounds and pauses as tags in the text: `<cheerful> … </cheerful>`, `<chuckles>`, `<pause>`.
 The [repository's README](https://github.com/vartalaap-si/livekit-plugins-vartaloop#expressive-voices) explains them.
+`transcriptionNode: (_ctx, text) => vartaloop.withoutTags(text)` in the agent keeps them off the caller's screen.

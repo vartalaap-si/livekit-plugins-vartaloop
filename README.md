@@ -54,8 +54,11 @@ const session = new AgentSession({
 });
 ```
 
-`examples/agent.py` is a complete agent (`python examples/agent.py console` talks to it through your microphone) and
-`examples/say.py` writes one sentence to a WAV file.
+`examples/agent.py` and `js/examples/agent.ts` are complete agents (`python examples/agent.py console` talks to it through your
+microphone), and `examples/say.py` writes one sentence to a WAV file.
+
+The guides take you from the keys to an agent on the phone, with recipes for phone numbers, English and push to talk:
+[Python](https://docs.vartaloop.ai/guides/livekit-python/), [Node.js](https://docs.vartaloop.ai/guides/livekit-node/).
 
 Node.js has the same options in camelCase (`endpointing_ms` is `endpointingMs`), see [js/README.md](js/README.md).
 
@@ -68,7 +71,7 @@ word times and confidence. `stt.recognize(...)` sends one recording of up to 2 m
 |---|---|---|
 | `language` | `hi` | `hi` for Hindi and Hinglish, English words included; `en` for English; `auto` for callers who may speak either |
 | `script` | `native` | `native` writes Hindi in Devanagari and English in Latin letters; `roman` and `deva` write everything in one of them |
-| `endpointing_ms` | `160` | the pause after which the final transcript is sent. At 160 ms it is there before the session's turn detection decides to answer. With `turn_detection="stt"` the same pause ends the turn: use a longer one, 500 or more. `0` leaves the end of an utterance to the session |
+| `endpointing_ms` | `160` | the pause after which the final transcript is sent. At 160 ms it is there before the session's turn detection decides to answer. With `turn_detection="stt"` the same pause ends the turn: use a longer one, 500 or more. `0` is for [push to talk](#push-to-talk) |
 | `expect` | `free` | `digits`, `amount`, `date` or `time` when that is what the agent has asked for; it decides how numbers are written |
 | `verbatim` | `False` | keep numbers as words |
 | `interim_results` | `True` | emit interim transcripts |
@@ -81,6 +84,23 @@ word times and confidence. `stt.recognize(...)` sends one recording of up to 2 m
 Audio is sent frame by frame at the rate it comes in and is resampled on the server, so nothing waits in a resampler or a
 buffer. If the connection breaks, the stream reconnects and sends again what no final transcript has covered, so no words
 are lost. For a service that stays away, put the plugin in LiveKit's `stt.FallbackAdapter` with a second one behind it.
+
+### Push to talk
+
+When a button ends the turn, let nothing else end it. The whole turn then comes back as one transcript:
+
+```python
+session = AgentSession(
+    stt=vartaloop.STT(language="hi", endpointing_ms=0),
+    llm=...,
+    tts=vartaloop.TTS(voice="hx6_bela"),
+    turn_handling={"turn_detection": "manual", "endpointing": {"min_delay": 0}},
+)
+# the button goes down: session.interrupt(), session.clear_user_turn(), session.input.set_audio_enabled(True)
+# the button comes up:  session.input.set_audio_enabled(False), session.commit_user_turn()
+```
+
+Without `min_delay: 0` LiveKit waits half a second after the button as well.
 
 ## Text-to-speech
 
@@ -131,12 +151,26 @@ Each sentence is its own message to the server, so the plugin reopens a mood in 
 back a tag that the sentence cutter has left on its own and still speaks a sound after the last sentence. On the other voices
 it removes the tags. `hx_…` is the earlier Hinglish v5; every `hx_<name>` is `hx6_<name>` in v6.
 
-The tags stay in the transcript that LiveKit sends to your frontend. To leave them out there, override the agent's
-`transcription_node` (`transcriptionNode` in Node.js), as `examples/agent.py` does.
+The transcript that LiveKit sends to your frontend is what the LLM wrote, tags included. `without_tags` leaves them out there:
+
+```python
+class Assistant(Agent):
+    def transcription_node(self, text, model_settings):
+        return vartaloop.without_tags(text)
+```
+
+```typescript
+const assistant = Agent.create({
+  instructions,
+  transcriptionNode: (_ctx, text) => vartaloop.withoutTags(text),
+});
+```
 
 ## Latency
 
-See [bench/README.md](bench/README.md) for how this is measured and for all the numbers.
+The plugins add nothing that can be told from chance. A final transcript comes 0.2 ms (Python) and 0.5 ms (Node.js) later than on
+a raw WebSocket, and the first audio of a reply within 1.5 ms of the raw API's, both in the median.
+[bench/README.md](bench/README.md) has the numbers and how they were measured.
 
 ## Development
 
