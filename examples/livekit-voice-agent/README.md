@@ -91,6 +91,7 @@ Everything is an environment variable (`.env` is read on start-up; see [`.env.ex
 | `VARTALOOP_STT_URL` | `ws://localhost:8090` | WebSocket base URL of a `vstt-server` (Vartaloop STT); the agent connects to `{url}/v1/stt/stream` |
 | `VARTALOOP_STT_LANGUAGE` | `hi` | transcription language for Vartaloop STT |
 | `VARTALOOP_STT_ENDPOINTING_MS` | `160` | silence after which Vartaloop STT sends the final transcript |
+| `TURN_MAX_WAIT_S` | `1.5` | the longest silence before the agent answers a caller who seems to go on; longer interrupts less, shorter answers sooner |
 | `STT_FALLBACK` | `0` | `1`: when the chosen STT fails in mid-call, the other one takes over |
 | `VARTALOOP_STT_API_KEY` | — | only if the `vstt-server` needs a key (`--api-keys`); sent as `x-api-key` |
 | `LLM_PROVIDER` | `anthropic` | `anthropic` (Claude) or `openai`; only that provider's key is needed |
@@ -155,7 +156,7 @@ turn is over, and the gap from that decision to the first audio. `agent.py` sets
 | stage | what is configured | why |
 |---|---|---|
 | end of speech | Silero VAD, `min_silence_duration=0.4` | first, cheap signal that the user paused |
-| end of turn | `TurnHandlingOptions(turn_detection=inference.TurnDetector(local_fallback=True), endpointing=EndpointingOptions(mode="dynamic", min_delay=0.3, max_delay=3.0))` | a small transformer reads the transcript so far and predicts whether the sentence is finished (English and Hindi). It waits `min_delay` 0.3 s when the turn is clearly over and up to `max_delay` 3 s when the user is mid-thought, so "I want to book a… " is not cut off. Hosted on LiveKit Cloud; the bundled local model elsewhere. |
+| end of turn | `TurnHandlingOptions(turn_detection=inference.TurnDetector(local_fallback=True), endpointing=EndpointingOptions(mode="fixed", min_delay=0.3, max_delay=1.5))` | a small model listens to the last seconds of sound and predicts whether the user has finished; it does not read the transcript, so it judges alike with every STT. When the turn is clearly over the answer starts after the VAD's 0.4 s; when the user is mid-thought the agent waits `TURN_MAX_WAIT_S` (1.5 s), so "I want to book a… " is not cut off. Hosted on LiveKit Cloud; the bundled local model elsewhere. |
 | STT | Deepgram `interim_results`, `no_delay`, `endpointing_ms=25`; Vartaloop `endpointing_ms=160` | partial transcripts stream in while the user is still speaking, and the final is there before the turn is declared over |
 | LLM start | `PreemptiveGenerationOptions(enabled=True)` | the LLM starts on the interim transcript while the turn detector is still deciding; a wrong guess is discarded, a right one hides most of the end-of-utterance delay |
 | LLM | Claude via `anthropic.LLM(max_tokens=300, caching="ephemeral")` | the system prompt is cached on Anthropic's side after the first turn; replies are bounded |
@@ -174,6 +175,19 @@ Measured on this machine against the live services (one spoken question, `python
 Both models gave the same answer. Opus is the default for answer quality; with preemptive generation most of its extra
 first-token time overlaps the turn decision. Set `ANTHROPIC_MODEL=claude-haiku-5-5` when every tenth of a second counts.
 The LLM is the largest share of the gap; the turn detector and Vartaloop together add well under half a second.
+
+How long to wait for somebody who seems to go on, measured with the bundled detector on 927 recordings of real people (Hindi,
+English and both mixed; the recording's own room tone behind each):
+
+| `max_delay` | wait at the end of a turn, mean / 90 % | the agent speaks into a pause of 0.3 s or more |
+|---|---|---|
+| 3.0 s | 1.04 / 3.0 s | 222 of 703 |
+| 2.0 s | 0.82 / 2.0 s | 227 |
+| **1.5 s** | **0.71 / 1.5 s** | **234** |
+| 1.0 s | 0.60 / 1.0 s | 253 |
+
+At 22 % of the ends the detector expects more although nothing comes: that is where the long wait is heard. Most of those pauses
+are between two sentences of one recording. A shorter VAD silence (0.3 s in place of 0.4) saves 0.08 s and speaks into 93 more: not taken.
 
 Every assistant turn logs one `turn metrics` line in the worker output with `llm_node_ttft`, `llm_node_ttfs` (first
 sentence), `tts_node_ttfb` and the end-of-turn delays, so you can see the effect of any change immediately.

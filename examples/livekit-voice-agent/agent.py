@@ -81,12 +81,12 @@ DEEPGRAM_LANGUAGE = os.getenv("DEEPGRAM_LANGUAGE", "hi")
 
 #: Which STT transcribes the caller: ``deepgram`` (default) or ``vartaloop`` (our own
 #: ``vstt-server``). The page picks it per session; this is the fallback when it sends nothing.
-#: Deepgram is the default so the demo keeps working when the Vartaloop STT is not reachable.
+#: Deepgram is the default here because anybody can run this file with a Deepgram key.
 STT_PROVIDER = os.getenv("STT_PROVIDER", "deepgram").lower()
 
-#: Where the Vartaloop STT server listens. It has no public endpoint yet (exposing it to the
-#: demo is a separate, deliberate step), so this defaults to a local server or an SSH tunnel to
-#: the box that runs it. The plugin appends ``/v1/stt/stream``. ``http(s)`` is rewritten to ``ws(s)``.
+#: Where the Vartaloop STT server listens: a local one by default, its address inside the network
+#: when the agent runs next to it, or ``wss://api.vartaloop.ai`` with ``VARTALOOP_STT_API_KEY``.
+#: The plugin appends ``/v1/stt/stream``. ``http(s)`` is rewritten to ``ws(s)``.
 VARTALOOP_STT_URL = os.getenv("VARTALOOP_STT_URL", "ws://localhost:8090")
 
 #: Language for the Vartaloop STT: ``hi`` (Hindi / Hinglish, default), ``en`` or ``auto``.
@@ -95,6 +95,13 @@ VARTALOOP_STT_LANGUAGE = os.getenv("VARTALOOP_STT_LANGUAGE", "hi")
 #: Silence after which the Vartaloop STT ends an utterance and sends its final transcript. The LLM
 #: starts on that transcript while the VAD and the turn detector are still deciding.
 VARTALOOP_STT_ENDPOINTING_MS = int(os.getenv("VARTALOOP_STT_ENDPOINTING_MS", "160"))
+
+#: The longest silence, in seconds, before the agent answers a caller who seems to go on. When the
+#: turn detector hears a finished turn, the answer starts after 0.4 s of silence; when it expects
+#: more, the agent waits this long. Measured on 927 recordings of real people: at 22 % of the ends
+#: it expects more and nothing comes, so every fifth answer has this wait. With 1.5 in place of 3.0
+#: the mean wait is 0.71 s, not 1.04, and the agent speaks into 2 more of 100 pauses (README).
+TURN_MAX_WAIT_S = float(os.getenv("TURN_MAX_WAIT_S", "1.5"))
 
 #: ``1``: when the chosen STT fails in the middle of a call, the other one takes over and the call
 #: goes on (the first is tried again in the background). The page's latency panel names the STT that
@@ -333,15 +340,19 @@ async def entrypoint(ctx: JobContext) -> None:
         llm=build_llm(),
         tts=tts,
         turn_handling=TurnHandlingOptions(
-            # A small transformer reads the transcript so far and predicts whether the user
-            # has finished (English and Hindi). Far fewer cut-offs mid-sentence than silence
-            # alone, and a faster hand-over when the sentence is clearly complete. Hosted on
-            # LiveKit Cloud; elsewhere the bundled local model (weights fetched once by
-            # `download-files`, then resident in memory).
+            # A small model listens to the last seconds of sound and predicts whether the user
+            # has finished (14 languages, Hindi and English among them). It does not read the
+            # transcript, so it judges alike whichever STT is chosen. Far fewer cut-offs
+            # mid-sentence than silence alone. Hosted on LiveKit Cloud; elsewhere the bundled
+            # local model.
             turn_detection=inference.TurnDetector(local_fallback=True),
             # How long to wait after speech stops: min_delay when the detector is confident
-            # the turn is over, up to max_delay when it thinks the user will continue.
-            endpointing=EndpointingOptions(mode="dynamic", min_delay=0.3, max_delay=3.0),
+            # the turn is over, max_delay when it thinks the user will continue.
+            # Not "dynamic": that learns min_delay from the caller's pauses, and livekit-agents 1.8
+            # takes a long silence between two turns for such a pause (out of it since 1.9.1,
+            # livekit/agents#7750). In a real call one of about 9 s took every later answer from
+            # 0.5 to 1.2 s.
+            endpointing=EndpointingOptions(mode="fixed", min_delay=0.3, max_delay=TURN_MAX_WAIT_S),
             # Start the LLM on the interim transcript while the detector is still deciding.
             # A wrong guess is discarded; a right one hides most of the end-of-turn delay.
             preemptive_generation=PreemptiveGenerationOptions(enabled=True),
