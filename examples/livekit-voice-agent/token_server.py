@@ -119,9 +119,10 @@ STT_API_KEY = os.getenv("VARTALOOP_STT_API_KEY", "")
 STT_PUBLIC_URL = os.getenv("STT_PUBLIC_URL", "wss://api.vartaloop.ai/v1/listen")
 STT_TOKEN_TTL_SECONDS = int(os.getenv("STT_TOKEN_TTL_SECONDS", "60"))
 STT_TOKENS_PER_IP_PER_HOUR = int(os.getenv("STT_TOKENS_PER_IP_PER_HOUR", "120"))
-#: Who gets one: ``preview`` = admins and preview accounts of the portal (the alpha),
-#: ``signed-in`` = every portal account. There is no way without a portal sign-in.
-STT_ACCESS = os.getenv("STT_ACCESS", "preview")
+#: Who gets one: ``admin`` = admins of the portal only (the default, and what any other word
+#: means), ``preview`` = the portal's preview accounts too, ``signed-in`` = every portal account.
+#: There is no way without a portal sign-in.
+STT_ACCESS = os.getenv("STT_ACCESS", "admin")
 
 _fernet = Fernet(AGENT_SHARED_SECRET.encode()) if AGENT_SHARED_SECRET else None
 
@@ -204,6 +205,13 @@ async def portal_user(authorization: str) -> dict | None:
         return None
     user = me.get("user") if isinstance(me, dict) else None
     return user if isinstance(user, dict) else None
+
+
+def may_use_stt(user: dict) -> bool:
+    """Whether ``STT_ACCESS`` lets this portal account speak to the speech-to-text server."""
+    if user.get("admin") is True or STT_ACCESS == "signed-in":
+        return True
+    return STT_ACCESS == "preview" and user.get("preview") is True
 
 
 async def caller_is_admin(authorization: str) -> bool:
@@ -306,7 +314,7 @@ async def handle_stt_token(request: web.Request) -> web.Response:
     user = await portal_user(request.headers.get("Authorization", ""))
     if user is None:
         raise web.HTTPUnauthorized(text="sign in to the portal first")
-    if STT_ACCESS != "signed-in" and not (user.get("admin") is True or user.get("preview") is True):
+    if not may_use_stt(user):
         raise web.HTTPForbidden(text="speech to text is in alpha and not open for this account")
     ip = client_ip(request)
     if over_limit(ip, STT_TOKENS_PER_IP_PER_HOUR, _recent_stt_tokens):

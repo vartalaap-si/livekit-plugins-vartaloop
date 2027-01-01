@@ -68,10 +68,9 @@ async def service(monkeypatch):
 PATH = "/integration/livekit/stt-token"
 
 
-@pytest.mark.parametrize("who", ["Bearer admin", "Bearer preview"])
-async def test_the_alpha_accounts_get_a_token_and_the_address(service, who):
+async def test_an_admin_gets_a_token_and_the_address(service):
     client, _, asked = service
-    resp = await client.post(PATH, headers={"Authorization": who}, json={})
+    resp = await client.post(PATH, headers={"Authorization": "Bearer admin"}, json={})
     assert resp.status == 200
     assert await resp.json() == {
         "access_token": "vt_tmp_1",
@@ -84,13 +83,35 @@ async def test_the_alpha_accounts_get_a_token_and_the_address(service, who):
 
 @pytest.mark.parametrize(
     "headers, status",
-    [({}, 401), ({"Authorization": "Bearer nobody"}, 401), ({"Authorization": "Bearer user"}, 403)],
+    [
+        ({}, 401),
+        ({"Authorization": "Bearer nobody"}, 401),
+        ({"Authorization": "Bearer user"}, 403),
+        ({"Authorization": "Bearer preview"}, 403),
+    ],
 )
 async def test_nobody_else_does(service, headers, status):
     client, _, asked = service
     resp = await client.post(PATH, headers=headers, json={})
     assert resp.status == status
     assert asked == []
+
+
+@pytest.mark.parametrize(
+    "access, statuses",
+    [
+        ("admin", {"admin": 200, "preview": 403, "user": 403}),
+        ("preview", {"admin": 200, "preview": 200, "user": 403}),
+        ("signed-in", {"admin": 200, "preview": 200, "user": 200}),
+        ("a typing mistake", {"admin": 200, "preview": 403, "user": 403}),
+    ],
+)
+async def test_who_may_follows_the_setting(service, monkeypatch, access, statuses):
+    client, module, _ = service
+    monkeypatch.setattr(module, "STT_ACCESS", access)
+    for who, status in statuses.items():
+        resp = await client.post(PATH, headers={"Authorization": f"Bearer {who}"})
+        assert (who, resp.status) == (who, status)
 
 
 async def test_open_to_every_account_when_set_so(service, monkeypatch):
