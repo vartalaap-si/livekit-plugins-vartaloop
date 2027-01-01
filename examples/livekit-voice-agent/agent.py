@@ -336,18 +336,62 @@ async def entrypoint(ctx: JobContext) -> None:
         ),
     )
 
-    # Per-turn latency. Every assistant message carries a MetricsReport: end_of_turn_delay
-    # (speech stopped -> turn decided), transcription_delay, llm_node_ttft (first token),
-    # tts_node_ttfb (first audio byte). These are the numbers to watch when tuning a voice
-    # agent; they go to the log, nowhere else.
+    # Per-turn latency. The numbers arrive split across two chat items: the USER message carries
+    # transcription_delay (STT: end of speech -> transcript) and end_of_turn_delay; the ASSISTANT
+    # message carries llm_node_ttft (first token), tts_node_ttfb (first audio byte) and e2e_latency
+    # (speech stopped -> first audio out). We keep the user numbers, pair them with the assistant's,
+    # log the lot, and forward a compact summary to the page on the ``vartaloop.metrics`` text topic
+    # so the demo can draw a live latency panel. These are the agent's own (server-side) numbers;
+    # the page times the browser round-trip for itself. transcription_delay is framework-timed, so
+    # it is reported the same way whether the caller picked Deepgram or the Vartaloop STT.
+    last_user_metrics: dict = {}
+
+    def _ms(value: object) -> int | None:
+        return round(value * 1000) if isinstance(value, (int, float)) else None
+
     @session.on("conversation_item_added")
     def _on_item(ev: ConversationItemAddedEvent) -> None:
-        if isinstance(ev.item, llm.ChatMessage) and ev.item.role == "assistant" and ev.item.metrics:
-            report = {
-                k: round(v, 3) if isinstance(v, (int, float)) else v
-                for k, v in ev.item.metrics.items()
+        item = ev.item
+        if not isinstance(item, llm.ChatMessage):
+            return
+        if item.role == "user":
+            # Reset on every user turn so a typed turn (no STT) never shows a stale number.
+            last_user_metrics.clear()
+            if item.metrics:
+                last_user_metrics.update(item.metrics)
+            return
+        if item.role != "assistant" or not item.metrics:
+            return
+        report = {
+            k: round(v, 3) if isinstance(v, (int, float)) else v
+            for k, v in {**last_user_metrics, **item.metrics}.items()
+        }
+        logger.info("turn metrics %s", report)
+        llm_ttft = _ms(item.metrics.get("llm_node_ttft"))
+        if llm_ttft is None:
+            # A greeting or a say(): no LLM turn, so there is no round-trip worth showing.
+            last_user_metrics.clear()
+            return
+        payload = json.dumps(
+            {
+                "v": 1,
+                "stt": chosen["stt"],
+                "stt_ms": _ms(last_user_metrics.get("transcription_delay")),
+                "eou_ms": _ms(last_user_metrics.get("end_of_turn_delay")),
+                "llm_ms": llm_ttft,
+                "tts_ms": _ms(item.metrics.get("tts_node_ttfb")),
+                "e2e_ms": _ms(item.metrics.get("e2e_latency")),
             }
-            logger.info("turn metrics %s", report)
+        )
+        last_user_metrics.clear()
+
+        async def _send() -> None:
+            try:
+                await ctx.room.local_participant.send_text(payload, topic="vartaloop.metrics")
+            except Exception as exc:  # noqa: BLE001 — telemetry must never break a turn
+                logger.debug("could not send latency metrics to the page: %s", exc)
+
+        asyncio.create_task(_send())
 
     # ``session.start`` publishes the agent's audio track and, by default, streams both the
     # user's and the agent's transcripts to the room on the ``lk.transcription`` text-stream
