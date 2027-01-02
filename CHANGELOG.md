@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.9.8 — unreleased (Node.js 1.12.2)
+## 1.9.8 — 2027-01-02 (Node.js 1.12.2)
 
 Needs `livekit-agents` 1.9.8 or `@livekit/agents` 1.12.1, or newer.
 
