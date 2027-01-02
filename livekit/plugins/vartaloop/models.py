@@ -1,7 +1,17 @@
 from typing import Literal
 
+STTLanguages = Literal["hi", "en", "auto"]
+"""Language of the speech: ``hi`` Hindi and Hinglish, ``en`` English, ``auto`` whichever is spoken."""
+
+STTScripts = Literal["native", "roman", "deva"]
+"""How a transcript is written: ``native`` Hindi in Devanagari and English in Latin letters,
+``roman`` everything in Latin letters, ``deva`` everything in Devanagari."""
+
+STTExpect = Literal["free", "digits", "amount", "date", "time"]
+"""What the user is asked for, which decides how numbers are written."""
+
 TTSModels = Literal["narad"]
-"""The Vartaloop model family. ``narad`` is the current Hinglish / Indian-English model."""
+"""The Vartaloop model family, for telemetry: the voice picks the model on the server."""
 
 TTSVoices = Literal[
     "saanvi",
@@ -12,30 +22,23 @@ TTSVoices = Literal[
     "arjun",
     "kiara",
     "kevin",
-    "hx_bela",
-    "hx_sahil",
-    "x_becca",
-    "x_stanley",
     "hx6_bela",
     "hx6_sahil",
-    "hx6_meera_x",
-    "hx6_meera_x_en",
+    "x_becca",
+    "x_stanley",
 ]
-"""A few of the voice ids. ``GET /v1/voices`` on the API lists every voice with its language,
-gender, model and the expressions it carries; any id from that list is accepted.
+"""A few of the voice ids. ``GET /v1/voices`` on the API lists every voice of the key with its
+language, gender and the expressions it carries; any id from that list is accepted.
 
-The expressive voices take mood, sound and pause tags in the text (``<warm> … </warm>``,
-``<laughs>``, ``<pause>``). They come in two naming schemes: the v5 voices are marked by a
-**prefix** — ``hx_`` (Hinglish v5 Expressive) and ``x_`` (English (US) Expressive) — and the
-v6 voices by a **suffix** — ``hx6_<name>_x`` (Hindi) and ``hx6_<name>_x_en`` (English). A plain
-``hx6_<name>`` is the v6 model's neutral voice. The v6 (``hx6_``) voices are served only to an
-admin-owned-org API key."""
+The voices starting ``hx6_`` (Hinglish v6), ``x_`` (English (US)) and ``hx_`` (Hinglish v5, which
+v6 replaces) are expressive: they take mood, sound and pause tags in the text
+(``<cheerful> … </cheerful>``, ``<laughs>``, ``<pause>``)."""
 
 TTSExpressions = Literal["neutral", "excited", "sad", "whisper"]
 """Expression of the delivery (the API's ``style`` field). ``neutral`` sends nothing and plays the
-voice as is. A voice without the requested expression plays neutral; an unknown name is a 400.
-On an expressive voice (``hx_…``, ``x_…``) it is sent as a mood tag, and any of the 82 moods
-(``warm``, ``calm``, ``reassuring``, ``whispers``, ...) is accepted."""
+voice as is. A voice without the requested expression plays neutral; any other name is refused.
+On an expressive voice it is sent as a mood tag, and any mood is accepted (``friendly``,
+``soothing``, ``whispers``, ...)."""
 
 TTSDigits = Literal["auto", "hi", "mixed", "en"]
 """How digits are read in Hinglish text: ``hi`` Hindi number words, ``mixed`` codes/OTPs/phones in

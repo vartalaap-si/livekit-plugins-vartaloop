@@ -71,18 +71,6 @@ async def test_connect_ws_generic_error_does_not_chain_cause():
     assert SECRET_API_KEY not in repr(err)
 
 
-def test_a_lower_output_rate_is_asked_of_the_server():
-    from livekit.plugins.vartaloop import TTS
-    from livekit.plugins.vartaloop.tts import _request_body
-
-    for rate in (8000, 16000):
-        tts = TTS(api_key=SECRET_API_KEY, sample_rate=rate)
-        assert tts.sample_rate == rate
-        assert _request_body(tts._opts, text="hi", request_id="r")["sample_rate"] == rate
-    tts = TTS(api_key=SECRET_API_KEY)
-    assert "sample_rate" not in _request_body(tts._opts, text="hi", request_id="r")
-
-
 def test_request_body_sends_only_what_differs_from_the_server_defaults():
     from livekit.plugins.vartaloop import TTS
     from livekit.plugins.vartaloop.tts import _request_body
@@ -106,6 +94,7 @@ def test_request_body_sends_only_what_differs_from_the_server_defaults():
         seed=7,
         temperature=0.5,
         postfx=False,
+        roman_hindi="off",
         raw=True,
     )
     body = _request_body(tts._opts, text="hi", request_id="r2")
@@ -117,12 +106,48 @@ def test_request_body_sends_only_what_differs_from_the_server_defaults():
     assert body["seed"] == 7
     assert body["temperature"] == 0.5
     assert body["postfx"] is False
+    assert body["roman_hindi"] == "off"
     assert body["raw"] is True
+    assert "sample_rate" not in body  # 24000 is the server default
     assert "model" not in body  # the server picks the model from the voice
 
-    tts.update_options(expression="neutral", profile="default", speed=None)
+    tts.update_options(expression="neutral", profile="default", speed=None, roman_hindi="auto")
     body = _request_body(tts._opts, text="hi", request_id="r3")
     assert "style" not in body and "profile" not in body and "speed" not in body
+    assert "roman_hindi" not in body
+
+
+def test_punctuation_alone_is_not_speech():
+    from livekit.plugins.vartaloop.tts import _has_speech
+
+    assert not _has_speech("...")
+    assert not _has_speech(" - !")
+    assert _has_speech("Welcome to our hotel.")
+    assert _has_speech("नमस्ते।")
+    assert _has_speech("4321")
+
+
+@pytest.mark.parametrize("rate", [16000, 8000])
+def test_a_lower_sample_rate_is_resampled_on_the_server(rate: int):
+    from livekit.plugins.vartaloop import TTS
+    from livekit.plugins.vartaloop.tts import _request_body
+
+    tts = TTS(api_key=SECRET_API_KEY, sample_rate=rate)
+    assert tts.sample_rate == rate
+    assert _request_body(tts._opts, text="hi", request_id="r")["sample_rate"] == rate
+
+
+def test_the_api_key_is_read_from_the_environment(monkeypatch: pytest.MonkeyPatch):
+    from livekit.plugins.vartaloop import TTS
+
+    monkeypatch.delenv("VARTALOOP_API_KEY", raising=False)
+    monkeypatch.delenv("VARTALAAP_API_KEY", raising=False)
+    with pytest.raises(ValueError):
+        TTS()
+    monkeypatch.setenv("VARTALAAP_API_KEY", "the-earlier-name")
+    assert TTS()._opts.api_key == "the-earlier-name"
+    monkeypatch.setenv("VARTALOOP_API_KEY", SECRET_API_KEY)
+    assert TTS()._opts.api_key == SECRET_API_KEY
 
 
 def test_options_are_validated():
@@ -134,9 +159,15 @@ def test_options_are_validated():
         TTS(api_key=SECRET_API_KEY, digits="de")
     with pytest.raises(ValueError):
         TTS(api_key=SECRET_API_KEY, sample_rate=44100)
+    with pytest.raises(ValueError):
+        TTS(api_key=SECRET_API_KEY, expression="warm")  # every request would be a 400
+    with pytest.raises(ValueError):
+        TTS(api_key=SECRET_API_KEY, roman_hindi="on")
     tts = TTS(api_key=SECRET_API_KEY)
     with pytest.raises(ValueError):
         tts.update_options(profile="radio")
+    with pytest.raises(ValueError):
+        tts.update_options(expression="warm")
     assert tts.model == "narad"
     assert tts.provider == "Vartaloop"
     assert tts.capabilities.streaming is True
@@ -172,6 +203,7 @@ class _FakeWS:
         silent_from: int | None = None,
         error_after_sends: int = 1,
         hang_sends_from: int | None = None,
+        break_off: tuple[int, int] | None = None,
     ) -> None:
         self.sent: list[dict] = []
         # utterances from this index on get no answer at all (a stalled server)
@@ -198,6 +230,8 @@ class _FakeWS:
         self._error_after_sends = error_after_sends
         # send_str of this utterance (1-based) and later never returns
         self._hang_sends_from = hang_sends_from
+        # this utterance (1-based) fails after so many frames
+        self._break_off = break_off
 
     async def send_str(self, data: str) -> None:
         body = json.loads(data)
@@ -215,11 +249,20 @@ class _FakeWS:
                 self._queue.append(_FakeMsg.text({"type": "error", **tagged, **body}))
         else:
             n = len(self.sent)
+            failure = {"type": "error", "request_id": rid, "status": 500, "error": "frame cap"}
+            if self._break_off == (n, 0):
+                self._queue.append(_FakeMsg.text(failure))
+                self._has_msg.set()
+                return
             self._queue.append(_FakeMsg.text({"type": "start", "request_id": rid, "chunks": 1}))
             self._queue.append(_FakeMsg.binary(bytes([n]) * 3840))
             self._queue.append(
                 _FakeMsg.text({"type": "first_audio_ms", "request_id": rid, "ms": 20})
             )
+            if self._break_off == (n, 1):
+                self._queue.append(_FakeMsg.text(failure))
+                self._has_msg.set()
+                return
             self._queue.append(_FakeMsg.binary(bytes([n]) * 3840))
             self._queue.append(_FakeMsg.text({"type": "end", "request_id": rid, "audio_s": 0.16}))
         self._has_msg.set()
@@ -288,6 +331,24 @@ async def test_stream_sends_one_utterance_per_sentence_and_plays_them_in_order()
 
 
 @pytest.mark.asyncio
+async def test_a_stream_of_punctuation_alone_plays_silence_instead_of_failing():
+    from livekit.plugins.vartaloop import TTS
+
+    tts = TTS(api_key=SECRET_API_KEY)
+    ws = _FakeWS()
+    tts._pool = _FakePool(ws)  # type: ignore[assignment]
+
+    # nothing is sent, and the stream ends with a little silence instead of a no-audio error
+    stream = tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=5.0))
+    stream.push_text("...")
+    stream.end_input()
+    frames = [ev.frame async for ev in stream]
+    assert ws.sent == []
+    assert sum(f.duration for f in frames) > 0
+    assert all(not any(f.data) for f in frames)
+
+
+@pytest.mark.asyncio
 async def test_stream_server_error_is_an_api_status_error_and_keeps_the_socket():
     from livekit.plugins.vartaloop import TTS
 
@@ -329,6 +390,41 @@ async def test_stream_server_error_with_other_utterances_in_flight_drops_the_soc
     assert len(ws.sent) == 2
     # the second utterance would still answer on that socket: it is not reused
     assert pool.removed is True
+
+
+@pytest.mark.asyncio
+async def test_a_sentence_broken_off_in_the_middle_does_not_take_the_reply_with_it():
+    from livekit.plugins.vartaloop import TTS
+
+    tts = TTS(api_key=SECRET_API_KEY)
+    pool = _FakePool(_FakeWS(break_off=(1, 1)))
+    tts._pool = pool  # type: ignore[assignment]
+
+    stream = tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=5.0))
+    stream.push_text("Your number is 9876543210. ")
+    stream.push_text("Is that right, or shall I change it?")
+    stream.end_input()
+    audio = b"".join([bytes(ev.frame.data) async for ev in stream])
+
+    # what there is of the first sentence, then the second in full
+    assert audio == b"\x01" * 3840 + b"\x02" * 2 * 3840
+    assert not pool.removed
+
+
+@pytest.mark.asyncio
+async def test_a_sentence_refused_after_another_was_heard_fails_the_stream():
+    from livekit.plugins.vartaloop import TTS
+
+    tts = TTS(api_key=SECRET_API_KEY)
+    tts._pool = _FakePool(_FakeWS(break_off=(2, 0)))  # type: ignore[assignment]
+
+    stream = tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=5.0))
+    stream.push_text("Your number is 9876543210. ")
+    stream.push_text("Is that right, or shall I change it?")
+    stream.end_input()
+    with pytest.raises(APIStatusError, match="frame cap"):
+        async for _ in stream:
+            pass
 
 
 @pytest.mark.asyncio
@@ -540,7 +636,60 @@ def test_which_status_codes_are_retried(status: int, retryable: bool):
     assert _status_error(status, "error", request_id=None).retryable is retryable
 
 
-# expressive voices (hx_ Hinglish v5, x_ English (US)): tags across the sentences of a reply
+async def test_an_interruption_stops_the_server_and_has_the_next_connection_ready():
+    from aiohttp import web
+
+    from livekit.plugins.vartaloop import TTS
+
+    connections: list[web.WebSocketResponse] = []
+
+    async def serve(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        connections.append(ws)
+        async for msg in ws:
+            rid = json.loads(msg.data)["request_id"]
+            await ws.send_str(json.dumps({"type": "start", "request_id": rid}))
+            for _ in range(5):  # an utterance that never ends
+                await ws.send_bytes(b"\x01\x00" * 2400)
+        return ws
+
+    app = web.Application()
+    app.router.add_get("/v1/tts/stream", serve)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = runner.addresses[0][1]
+
+    async with aiohttp.ClientSession() as session:
+        tts = TTS(api_key=SECRET_API_KEY, base_url=f"http://127.0.0.1:{port}", http_session=session)
+        try:
+            stream = tts.stream()
+            stream.push_text("एक लंबा जवाब जो बीच में रुक जाता है। ")
+            stream.flush()
+            await stream.__anext__()
+            await stream.aclose()
+
+            for _ in range(200):
+                if len(connections) == 2 and connections[0].closed:
+                    break
+                await asyncio.sleep(0.01)
+            assert len(connections) == 2 and connections[0].closed
+            assert not connections[1].closed
+
+            stream = tts.stream()
+            stream.push_text("अगला जवाब। ")
+            stream.end_input()
+            await stream.__anext__()
+            assert len(connections) == 2  # it did not have to connect
+            await stream.aclose()
+        finally:
+            await tts.aclose()
+            await runner.cleanup()
+
+
+# expressive voices (hx6_ Hinglish v6, x_ English (US), hx_ Hinglish v5): tags across the sentences
 
 
 def _carry(sentences: list[str], expression: str | None = None) -> list[str]:
@@ -585,12 +734,14 @@ def test_expression_wraps_only_sentences_without_a_mood():
 
 
 def test_expression_on_an_expressive_voice_is_a_mood_never_a_style():
+    from livekit.plugins.vartaloop._tags import TagCarry
     from livekit.plugins.vartaloop.tts import TTS, _prepare_text, _request_body
 
-    tts = TTS(api_key=SECRET_API_KEY, voice="hx_bela", expression="whisper")
-    body = _request_body(tts._opts, text=_prepare_text(tts._opts, "Ek raaz."), request_id="r")
-    assert "style" not in body
-    assert body["text"] == "<whispers> Ek raaz. </whispers>"
+    for voice in ("hx6_bela", "hx6_bela_human", "hx6_meera_x_en", "hx_bela", "x_becca"):
+        tts = TTS(api_key=SECRET_API_KEY, voice=voice, expression="whisper")
+        text = _prepare_text(tts._opts, "Ek raaz.", TagCarry())
+        assert "style" not in _request_body(tts._opts, text=text, request_id="r")
+        assert text == "<whispers> Ek raaz. </whispers>"
     with pytest.raises(ValueError):
         TTS(api_key=SECRET_API_KEY, voice="x_becca", expression="glad")
     # today's voices keep `style`
@@ -599,23 +750,12 @@ def test_expression_on_an_expressive_voice_is_a_mood_never_a_style():
 
 
 def test_tags_are_removed_for_a_voice_that_would_read_them_aloud():
+    from livekit.plugins.vartaloop._tags import TagCarry
     from livekit.plugins.vartaloop.tts import TTS, _prepare_text
 
     tts = TTS(api_key=SECRET_API_KEY, voice="saanvi")
-    assert _prepare_text(tts._opts, "<warm> Namaste, <laughs> kaise ho? </warm> <b>") == (
-        "Namaste, kaise ho? <b>"
-    )
-
-
-def test_roman_hindi_is_sent_only_when_off():
-    from livekit.plugins.vartaloop.tts import TTS, _request_body
-
-    tts = TTS(api_key=SECRET_API_KEY)
-    assert "roman_hindi" not in _request_body(tts._opts, text="x", request_id="r")
-    tts.update_options(roman_hindi="off")
-    assert _request_body(tts._opts, text="x", request_id="r")["roman_hindi"] == "off"
-    with pytest.raises(ValueError):
-        tts.update_options(roman_hindi="maybe")
+    text = "<warm> Namaste, <laughs> kaise ho? </warm> <b>"
+    assert _prepare_text(tts._opts, text, TagCarry()) == "Namaste, kaise ho? <b>"
 
 
 def test_a_mood_closed_at_the_start_of_a_sentence_is_not_reopened():
@@ -652,6 +792,26 @@ def test_angle_brackets_that_are_not_tags_are_spoken():
     assert _carry(["<button>."]) == ["<button>."]
 
 
+@pytest.mark.parametrize("size", [1, 3, 7, 1000])
+@pytest.mark.asyncio
+async def test_the_transcript_has_no_tags_wherever_the_llm_cuts_its_text(size):
+    from livekit.plugins.vartaloop import without_tags
+
+    async def read(text: str) -> str:
+        async def llm():
+            for i in range(0, len(text), size):
+                yield text[i : i + size]
+
+        return "".join([piece async for piece in without_tags(llm())])
+
+    reply = (
+        "<very> <cheerful> नमस्ते! </cheerful> जी<laughs> हाँ, <pause> 3 < 5 है। <button> दबाइए <sighs>"
+    )
+    assert await read(reply) == "नमस्ते! जी हाँ, 3 < 5 है। <button> दबाइए"
+    assert await read("cut off <chee") == "cut off <chee"
+    assert await read("<laughs>") == ""
+
+
 async def test_tagged_text_through_the_default_tokenizer():
     from livekit.agents import tokenize
     from livekit.plugins.vartaloop._tags import TagCarry
@@ -674,6 +834,53 @@ async def test_tagged_text_through_the_default_tokenizer():
         assert not any(c.isalnum() for c in bare), (text, sent)
     assert "<calm> Your room is ready now, on the fourth floor. </calm>" in " ".join(sent)
     assert sent[-1].endswith("<laughs>")
+
+
+async def _spoken(voice: str, reply: str) -> tuple[list[dict], bytes]:
+    """What the server is sent, and the audio that comes back, for a reply pushed as an LLM does."""
+    from livekit.plugins.vartaloop import TTS
+
+    tts = TTS(api_key=SECRET_API_KEY, voice=voice)
+    ws = _FakeWS()
+    tts._pool = _FakePool(ws)  # type: ignore[assignment]
+    stream = tts.stream(conn_options=APIConnectOptions(max_retry=0, timeout=5.0))
+    for i in range(0, len(reply), 7):
+        stream.push_text(reply[i : i + 7])
+    stream.end_input()
+    audio = b"".join([bytes(ev.frame.data) async for ev in stream])
+    return ws.sent, audio
+
+
+async def test_a_tagged_reply_is_streamed_as_sentences_that_each_carry_their_mood():
+    sent, audio = await _spoken(
+        "hx6_sahil",
+        "<cheerful> नमस्ते, Aurelian में आपका स्वागत है। आपका suite तैयार है। </cheerful> "
+        "<whispers> एक बात बताऊँ? आज chef ने कुछ खास बनाया है। </whispers> <chuckles>",
+    )
+    texts = [m["text"] for m in sent]
+    assert texts[:3] == [
+        "<cheerful> नमस्ते, Aurelian में आपका स्वागत है।",
+        "<cheerful> आपका suite तैयार है।",
+        "<whispers> एक बात बताऊँ?",
+    ]
+    # the sound after the last sentence is spoken, with it or on its own
+    assert " ".join(texts[3:]).replace("</whispers> ", "") == (
+        "<whispers> आज chef ने कुछ खास बनाया है। <chuckles>"
+    )
+    assert all("style" not in m for m in sent)
+    # all of the audio is played; a sentence of nothing but tags is at most a short silence
+    assert len(audio.replace(b"\0", b"")) == len(sent) * 2 * 3840
+
+
+async def test_a_reply_of_only_a_sound_is_spoken():
+    sent, audio = await _spoken("hx6_bela", "<laughs>")
+    assert [m["text"] for m in sent] == ["<laughs>"]
+    assert audio
+
+
+async def test_a_voice_without_tags_is_sent_the_words_alone():
+    sent, _ = await _spoken("saanvi", "<cheerful> नमस्ते जी, कैसे हैं आप? </cheerful> <chuckles>")
+    assert [m["text"] for m in sent] == ["नमस्ते जी, कैसे हैं आप?"]
 
 
 def _strip_moods_and_words_inside(text: str) -> str:

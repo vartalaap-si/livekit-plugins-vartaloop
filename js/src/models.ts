@@ -2,19 +2,29 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+/** Language of the speech: `hi` Hindi and Hinglish, `en` English, `auto` whichever is spoken. */
+export type STTLanguages = 'hi' | 'en' | 'auto';
+
 /**
- * The Vartaloop model family. `narad` is the current Hinglish / Indian-English model.
- *
- * @remarks
- * The API has no model field; the value names the model in metrics and logs only.
+ * How a transcript is written: `native` Hindi in Devanagari and English in Latin letters, `roman`
+ * everything in Latin letters, `deva` everything in Devanagari.
  */
+export type STTScripts = 'native' | 'roman' | 'deva';
+
+/** What the user is asked for, which decides how numbers are written. */
+export type STTExpect = 'free' | 'digits' | 'amount' | 'date' | 'time';
+
+/** The Vartaloop model family, for telemetry: the voice picks the model on the server. */
 export type TTSModels = 'narad';
 
 /**
- * A few of the voice ids. `GET /v1/voices` on the API lists every voice with its language, gender,
- * model and the expressions it carries; any id from that list is accepted. Ids starting `hx_` are
- * Hinglish v5 Expressive and `x_` English (US) Expressive: they take mood, sound and pause tags in
- * the text (`<warm> … </warm>`, `<laughs>`, `<pause>`).
+ * A few of the voice ids. `GET /v1/voices` on the API lists every voice of the key with its
+ * language, gender and the expressions it carries; any id from that list is accepted.
+ *
+ * @remarks
+ * The voices starting `hx6_` (Hinglish v6), `x_` (English (US)) and `hx_` (Hinglish v5, which v6
+ * replaces) are expressive: they take mood, sound and pause tags in the text
+ * (`<cheerful> … </cheerful>`, `<laughs>`, `<pause>`).
  */
 export type TTSVoices =
   | 'saanvi'
@@ -25,16 +35,16 @@ export type TTSVoices =
   | 'arjun'
   | 'kiara'
   | 'kevin'
-  | 'hx_bela'
-  | 'hx_sahil'
+  | 'hx6_bela'
+  | 'hx6_sahil'
   | 'x_becca'
   | 'x_stanley';
 
 /**
  * Expression of the delivery (the API's `style` field). `neutral` sends nothing and plays the
- * voice as is. A voice without the requested expression plays neutral; an unknown name is a 400.
- * On an expressive voice (`hx_…`, `x_…`) it is sent as a mood tag, and any of the 82 moods (`warm`,
- * `calm`, `reassuring`, `whispers`, ...) is accepted.
+ * voice as is. A voice without the requested expression plays neutral; any other name is refused.
+ * On an expressive voice it is sent as a mood tag, and any mood is accepted (`friendly`,
+ * `soothing`, `whispers`, ...).
  */
 export type TTSExpressions = 'neutral' | 'excited' | 'sad' | 'whisper';
 

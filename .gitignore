@@ -4,3 +4,7 @@ __pycache__/
 .venv/
 .venv-test/
 .env
+js/node_modules/
+js/dist/
+*.tgz
+dist/

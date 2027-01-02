@@ -14,7 +14,7 @@
 
 """Text-to-speech over the Vartaloop API.
 
-Two paths, both 16-bit PCM mono at 24 kHz:
+Two paths, both 16-bit PCM mono at 24 kHz (16 or 8 kHz on request):
 
 * :class:`ChunkedStream` (``synthesize()``): one ``POST /v1/tts`` per text, the chunked body is
   forwarded as it arrives.
@@ -30,12 +30,13 @@ warm engine); nothing here waits for a whole utterance.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import weakref
 from collections import deque
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, get_args
 
 import aiohttp
 
@@ -65,19 +66,31 @@ from .models import (
 from .version import __version__
 
 DEFAULT_BASE_URL = "https://api.vartaloop.ai"
-DEFAULT_MODEL = "narad"
+DEFAULT_MODEL = "narad"  # reported for telemetry; the voice picks the model on the server
 DEFAULT_VOICE = "saanvi"
 API_KEY_ENV = "VARTALOOP_API_KEY"
 _LEGACY_API_KEY_ENV = "VARTALAAP_API_KEY"  # the product's earlier name, still honoured
 SAMPLE_RATE = 24000
-OUTPUT_SAMPLE_RATES = (8000, 16000, 24000)
+# Output rates the API delivers; anything but 24000 is resampled on the server.
+SAMPLE_RATES = (8000, 16000, 24000)
+EXPRESSIONS: tuple[str, ...] = get_args(TTSExpressions)
+
+
+def _has_speech(text: str) -> bool:
+    """Whether ``text`` has something to say: the API answers 400 `nothing to say after
+    normalisation` to an utterance of punctuation alone."""
+    return any(c.isalnum() for c in text)
+
+
 NUM_CHANNELS = 1
 USER_AGENT = f"livekit-plugins-vartaloop/{__version__}"
 
-# A pooled socket is reopened after this long so one call cannot pin a connection forever.
+# A pooled socket that was not used for this long is reopened.
 _MAX_SESSION_DURATION = 300.0
 # WebSocket protocol pings while the socket idles between turns in the pool.
 _WS_HEARTBEAT = 20.0
+# A dead connection does not answer a close frame.
+_CLOSE_TIMEOUT = 1.0
 # Wall-time ceiling for one REST request (the server's own per-request limit is 120 s).
 _HTTP_TOTAL_TIMEOUT = 120.0
 
@@ -119,6 +132,9 @@ def _check_options(o: _TTSOptions) -> None:
         raise ValueError("roman_hindi must be auto or off")
     if _tags.is_expressive(o.voice):
         _tags.expression_mood(o.expression)  # an expression with no matching mood is refused here
+    elif o.expression not in EXPRESSIONS:
+        # the API answers 400 `unknown style` for every request: refuse it up front
+        raise ValueError(f"expression must be one of {', '.join(EXPRESSIONS)}")
 
 
 def _expression_mood(opts: _TTSOptions) -> str | None:
@@ -126,12 +142,13 @@ def _expression_mood(opts: _TTSOptions) -> str | None:
     return _tags.expression_mood(opts.expression) if _tags.is_expressive(opts.voice) else None
 
 
-def _prepare_text(opts: _TTSOptions, text: str) -> str:
-    """One whole text for ``POST /v1/tts``: the expression as a mood on an expressive voice, the
-    tags removed on a voice that would read them out as words."""
+def _prepare_text(opts: _TTSOptions, text: str, carry: _tags.TagCarry) -> str:
+    """The text to send: on an expressive voice with the moods that are still open and the
+    expression as a mood, on the others without the tags, which they would read out as words.
+    Empty when it is nothing but tags."""
     if not _tags.is_expressive(opts.voice):
         return _tags.strip_tags(text)
-    return _tags.TagCarry().prepare(text, expression=_expression_mood(opts)) or text
+    return carry.prepare(text, expression=_expression_mood(opts)) or ""
 
 
 def _request_body(opts: _TTSOptions, *, text: str, request_id: str) -> dict[str, Any]:
@@ -163,10 +180,10 @@ def _request_body(opts: _TTSOptions, *, text: str, request_id: str) -> dict[str,
         body["profile"] = opts.profile
     if opts.roman_hindi is not None and opts.roman_hindi != "auto":
         body["roman_hindi"] = opts.roman_hindi
-    if opts.raw:
-        body["raw"] = True
     if opts.sample_rate != SAMPLE_RATE:
         body["sample_rate"] = opts.sample_rate
+    if opts.raw:
+        body["raw"] = True
     return body
 
 
@@ -198,18 +215,17 @@ class TTS(tts.TTS):
         Args:
             api_key (str, optional): The Vartaloop API key (``vt_live_…``). Read from the
                 ``VARTALOOP_API_KEY`` environment variable when not given.
-            model (TTSModels | str, optional): The model family. Defaults to ``narad``.
+            model (TTSModels | str, optional): The model family, for telemetry only.
             voice (TTSVoices | str, optional): The voice id. Defaults to ``saanvi``. The voice
                 decides the language and the model: Hinglish text to a Hinglish voice, English
-                text to an English one. Voices starting ``hx_`` (Hinglish v5 Expressive, e.g.
-                ``hx_bela``, ``hx_sahil``) and ``x_`` (English (US) Expressive, e.g. ``x_becca``,
-                ``x_stanley``) take direction as tags in the text: ``<warm> … </warm>``,
-                ``<laughs>``, ``<pause>``. ``GET /v1/voices`` lists the ids.
+                text to an English one. Voices starting ``hx6_`` (Hinglish v6, e.g. ``hx6_bela``)
+                and ``x_`` (English (US), e.g. ``x_becca``) take direction as tags in the text:
+                ``<cheerful> … </cheerful>``, ``<laughs>``, ``<pause>``. ``GET /v1/voices`` lists
+                the ids.
             expression (TTSExpressions | str, optional): Delivery of the voice: ``neutral``
                 (default), ``excited``, ``sad`` or ``whisper``. A voice without that expression
-                plays neutral. On an expressive voice it is sent as a mood tag around every
-                sentence that has no mood of its own, and any of the 82 moods is accepted
-                (``warm``, ``calm``, ``reassuring``, ...).
+                plays neutral; any other name is refused. On an expressive voice it is a mood
+                around every sentence that has none of its own, and any mood is accepted.
             digits (TTSDigits | str, optional): The language digits are read in for Hinglish
                 voices: ``auto`` (default), ``hi``, ``mixed`` or ``en``.
             speed (float, optional): Speaking pace, 0.5 to 2.0; the pitch stays the same. Unset
@@ -225,8 +241,8 @@ class TTS(tts.TTS):
                 written.
             raw (bool, optional): Skip the server's text normaliser (the text is already
                 normalised). Defaults to False.
-            sample_rate (int, optional): Output sample rate: 24000 (the model's, default), 16000
-                or 8000. The server resamples, so a phone-band agent gets telephone audio.
+            sample_rate (int, optional): Output sample rate: 24000 (default, the model's own),
+                16000 or 8000, resampled on the server.
             base_url (str, optional): The API base URL. Defaults to ``https://api.vartaloop.ai``.
             http_session (aiohttp.ClientSession | None, optional): An existing aiohttp session to
                 use. If not provided, the agents' shared session is used.
@@ -247,10 +263,8 @@ class TTS(tts.TTS):
                 "Vartaloop API key is required, either as argument or set"
                 f" {API_KEY_ENV} environment variable"
             )
-        if sample_rate not in OUTPUT_SAMPLE_RATES:
-            raise ValueError(
-                f"sample_rate must be one of {OUTPUT_SAMPLE_RATES}, got {sample_rate}"
-            )
+        if sample_rate not in SAMPLE_RATES:
+            raise ValueError("sample_rate must be 24000, 16000 or 8000")
 
         self._opts = _TTSOptions(
             model=model,
@@ -275,8 +289,9 @@ class TTS(tts.TTS):
             connect_cb=self._connect_ws,
             close_cb=self._close_ws,
             max_session_duration=_MAX_SESSION_DURATION,
-            mark_refreshed_on_get=False,
+            mark_refreshed_on_get=True,
         )
+        self._reconnect_tasks = set[asyncio.Task[None]]()
         self._streams = weakref.WeakSet[SynthesizeStream]()
         self._sentence_tokenizer = (
             tokenizer if is_given(tokenizer) else tokenize.basic.SentenceTokenizer()
@@ -317,7 +332,8 @@ class TTS(tts.TTS):
         return ws
 
     async def _close_ws(self, ws: aiohttp.ClientWebSocketResponse) -> None:
-        await ws.close()
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(ws.close(), _CLOSE_TIMEOUT)
 
     def _ensure_session(self) -> aiohttp.ClientSession:
         if not self._session:
@@ -329,6 +345,19 @@ class TTS(tts.TTS):
         """Open the pooled WebSocket ahead of the first turn so the greeting does not pay the
         TCP + TLS handshake."""
         self._pool.prewarm()
+
+    def _reconnect(self) -> None:
+        """After an interruption: close its socket, which is what stops the server, and open the
+        next one, so that the next reply waits for neither."""
+
+        async def _close_and_connect() -> None:
+            with contextlib.suppress(APIError):  # the next reply tries again and reports it
+                async with self._pool.connection(timeout=DEFAULT_API_CONNECT_OPTIONS.timeout):
+                    pass
+
+        task = asyncio.create_task(_close_and_connect())
+        self._reconnect_tasks.add(task)
+        task.add_done_callback(self._reconnect_tasks.discard)
 
     async def list_voices(self) -> list[dict[str, Any]]:
         """``GET /v1/voices``: the voices this key may use, with ``language``, ``gender``,
@@ -368,7 +397,7 @@ class TTS(tts.TTS):
             model (TTSModels | str, optional): The model family.
             voice (TTSVoices | str, optional): The voice id.
             expression (TTSExpressions | str, optional): ``neutral``, ``excited``, ``sad``,
-                ``whisper``; on an expressive voice any of the 82 moods.
+                ``whisper``; on an expressive voice any mood.
             digits (TTSDigits | str, optional): ``auto``, ``hi``, ``mixed`` or ``en``.
             speed (float | None, optional): Pace 0.5 to 2.0; ``None`` returns to the voice's pace.
             temperature (float | None, optional): Sampling noise 0 to 2.
@@ -421,6 +450,7 @@ class TTS(tts.TTS):
             await stream.aclose()
 
         self._streams.clear()
+        await utils.aio.cancel_and_wait(*self._reconnect_tasks)
         await self._pool.aclose()
 
 
@@ -434,7 +464,7 @@ class ChunkedStream(tts.ChunkedStream):
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         request_id = utils.shortuuid()
-        text = _prepare_text(self._opts, self._input_text)
+        text = _prepare_text(self._opts, self._input_text, _tags.TagCarry()) or self._input_text
         body = _request_body(self._opts, text=text, request_id=request_id)
         body["stream"] = True
 
@@ -507,8 +537,9 @@ class SynthesizeStream(tts.SynthesizeStream):
         sent_tokenizer_stream = self._tts._sentence_tokenizer.stream()
         # moods that span sentences and tags cut off on their own, see _tags.TagCarry
         tag_carry = _tags.TagCarry()
-        # utterances sent and not yet ended: (request_id, segment_id), in order
-        pending: deque[tuple[str, str]] = deque()
+        # utterances sent and not yet ended: (request_id, segment_id), in order; a request_id of
+        # None is a sentence with nothing to say, played as a short silence in its place
+        pending: deque[tuple[str | None, str]] = deque()
         # set once a message is on the wire, or when there is nothing to send
         sent_or_done = asyncio.Event()
         # set after every send: an untimed wait (nothing was pending) must restart with a timeout
@@ -525,37 +556,31 @@ class SynthesizeStream(tts.SynthesizeStream):
 
         async def _send_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             segment_id = request_id
+
+            async def _speak(opts: _TTSOptions, text: str) -> None:
+                self._mark_started()
+                if _has_speech(text):
+                    utt_id = utils.shortuuid()
+                    pending.append((utt_id, segment_id))
+                    await ws.send_str(json.dumps(_request_body(opts, text=text, request_id=utt_id)))
+                else:
+                    # nothing to say is refused by the API: it is not sent, and plays as silence
+                    # so the segment still has audio
+                    pending.append((None, segment_id))
+                sent_or_done.set()
+                utterance_sent.set()
+
             try:
                 async for ev in sent_tokenizer_stream:
+                    segment_id = ev.segment_id or request_id
                     # the owning TTS's current options: an update_options() between two
                     # sentences applies to the next one, the socket stays
                     opts = self._tts._opts
-                    text = ev.token.strip()
-                    if _tags.is_expressive(opts.voice):
-                        text = tag_carry.prepare(text, expression=_expression_mood(opts)) or ""
-                    else:
-                        text = _tags.strip_tags(text)
-                    if not text:
-                        continue
-                    utt_id = utils.shortuuid()
-                    body = _request_body(opts, text=text, request_id=utt_id)
-                    segment_id = ev.segment_id or request_id
-                    pending.append((utt_id, segment_id))
-                    self._mark_started()
-                    await ws.send_str(json.dumps(body))
-                    sent_or_done.set()
-                    utterance_sent.set()
+                    await _speak(opts, _prepare_text(opts, ev.token.strip(), tag_carry))
 
                 tail = tag_carry.finish()  # a sound after the last sentence (`… hai. <laughs>`)
                 if tail and _tags.is_expressive(self._tts._opts.voice):
-                    utt_id = utils.shortuuid()
-                    pending.append((utt_id, segment_id))
-                    self._mark_started()
-                    await ws.send_str(
-                        json.dumps(_request_body(self._tts._opts, text=tail, request_id=utt_id))
-                    )
-                    sent_or_done.set()
-                    utterance_sent.set()
+                    await _speak(self._tts._opts, tail)
             finally:
                 sender_done.set()
                 sent_or_done.set()
@@ -563,16 +588,32 @@ class SynthesizeStream(tts.SynthesizeStream):
         async def _recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             await sent_or_done.wait()
             if sender_done.is_set() and not pending:
-                return  # nothing was sent (empty input)
+                return  # nothing was pushed (empty input)
 
             current_segment: str | None = None
             current_utt: str | None = None
+            heard = False  # whether audio of the current utterance has been passed on
+            silence = b"\0" * (self._opts.sample_rate // 100 * 2 * NUM_CHANNELS)  # 10 ms
+
+            def _play_silences() -> None:
+                nonlocal current_segment
+                while pending and pending[0][0] is None:
+                    _, seg = pending.popleft()
+                    if current_segment != seg:
+                        if current_segment is not None:
+                            output_emitter.end_segment()
+                        output_emitter.start_segment(segment_id=seg)
+                        current_segment = seg
+                    output_emitter.push(silence)
+
             while True:
+                _play_silences()
                 if sender_done.is_set() and not pending:
                     # the last utterance ended before the input closed: nothing more will come
                     output_emitter.end_input()
                     return
                 msg = await _receive_or_sender_done(ws)
+                _play_silences()  # queued while waiting: an event can only be for what follows
                 if msg is None:
                     continue
                 if msg.type in (
@@ -592,6 +633,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                         # audio of an utterance we did not start (a stale pooled socket)
                         continue
                     output_emitter.push(msg.data)
+                    heard = True
                     continue
 
                 if msg.type != aiohttp.WSMsgType.TEXT:
@@ -602,7 +644,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                 ev_type = data.get("type")
                 ev_utt = data.get("request_id")
 
-                ours = bool(pending) and ev_utt == pending[0][0]
+                ours = bool(pending) and pending[0][0] is not None and ev_utt == pending[0][0]
                 if ev_type == "error":
                     if ev_utt is not None and not ours:
                         # a late error of an utterance that is not ours (pooled socket leftover)
@@ -615,9 +657,14 @@ class SynthesizeStream(tts.SynthesizeStream):
                     )
                     if not ours:
                         raise err  # untagged: the session itself failed, drop the socket
-                    # the server ends only the failed utterance and keeps the session;
-                    # _run decides whether the socket can go back to the pool
-                    raise _UtteranceError(err)
+                    # the server ends only the failed utterance and keeps the session
+                    if not heard:
+                        # _run decides whether the socket can go back to the pool
+                        raise _UtteranceError(err)
+                    # broken off in the middle: a retry would say it twice, and failing here would
+                    # take the sentences behind it along
+                    logger.warning("Vartaloop broke off a sentence: %s", err)
+                    ev_type = "end"
 
                 if not ours:
                     # an event of an utterance that is not ours (left over on a pooled socket)
@@ -625,6 +672,7 @@ class SynthesizeStream(tts.SynthesizeStream):
 
                 if ev_type == "start":
                     current_utt, seg = pending[0]
+                    assert current_utt is not None  # silences are played before any event
                     if current_segment != seg:
                         if current_segment is not None:
                             output_emitter.end_segment()
@@ -634,6 +682,7 @@ class SynthesizeStream(tts.SynthesizeStream):
                 elif ev_type == "end":
                     pending.popleft()
                     current_utt = None
+                    heard = False
                     if sender_done.is_set() and not pending:
                         output_emitter.end_input()
                         return
@@ -695,6 +744,9 @@ class SynthesizeStream(tts.SynthesizeStream):
                     await utils.aio.gracefully_cancel(*tasks)
             if utterance_error is not None:
                 raise utterance_error
+        except asyncio.CancelledError:
+            self._tts._reconnect()
+            raise
         except asyncio.TimeoutError:
             raise APITimeoutError() from None
         except aiohttp.ClientResponseError as e:
